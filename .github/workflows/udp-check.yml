@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       max_udp_candidates:
-        description: 'Maximum servers to probe with real UDP (STUN + burst)'
+        description: 'Maximum servers to probe with deep UDP (6 STUN + 20 burst + re-verify)'
         required: false
-        default: '650'
+        default: '450'
       max_passed:
         description: 'Stop early once this many servers pass UDP'
         required: false
@@ -17,7 +17,7 @@ on:
       udp_workers:
         description: 'Parallel sing-box/xray probe workers'
         required: false
-        default: '24'
+        default: '16'
 
 permissions:
   contents: read
@@ -99,9 +99,9 @@ jobs:
             --singbox .engines/sing-box \
             --xray .engines/xray \
             --output servers-udp.json \
-            --max-udp-candidates "${{ github.event.inputs.max_udp_candidates || '650' }}" \
+            --max-udp-candidates "${{ github.event.inputs.max_udp_candidates || '450' }}" \
             --max-passed "${{ github.event.inputs.max_passed || '250' }}" \
-            --udp-workers "${{ github.event.inputs.udp_workers || '24' }}" \
+            --udp-workers "${{ github.event.inputs.udp_workers || '16' }}" \
             --firebase-project "${{ env.FIREBASE_PROJECT_ID }}" \
             --firestore-collection "${{ env.FIRESTORE_COLLECTION }}" \
             --firestore-doc "${{ env.FIRESTORE_DOC }}" \
