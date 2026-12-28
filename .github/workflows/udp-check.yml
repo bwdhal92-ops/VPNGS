@@ -1,0 +1,130 @@
+name: VPNGS Cloud UDP Scanner
+
+on:
+  schedule:
+    # Runs automatically every 30 minutes (UTC).
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      max_udp_candidates:
+        description: 'Maximum servers to probe with real UDP (STUN + burst)'
+        required: false
+        default: '650'
+      max_passed:
+        description: 'Stop early once this many servers pass UDP'
+        required: false
+        default: '250'
+      udp_workers:
+        description: 'Parallel sing-box/xray probe workers'
+        required: false
+        default: '24'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vpngs-udp-check
+  cancel-in-progress: false
+
+jobs:
+  scan-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      SINGBOX_VERSION: '1.12.12'
+      XRAY_VERSION: '25.5.16'
+      FIREBASE_PROJECT_ID: 'invertible-pipe-452821-h7'
+      FIRESTORE_COLLECTION: 'vpngs'
+      FIRESTORE_DOC: 'udp_servers'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: scripts/requirements.txt
+
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip && pip install -r scripts/requirements.txt
+
+      - name: Cache proxy engines (sing-box + Xray)
+        id: cache-engines
+        uses: actions/cache@v4
+        with:
+          path: .engines
+          key: vpngs-engines-${{ env.SINGBOX_VERSION }}-${{ env.XRAY_VERSION }}
+
+      - name: Download sing-box and Xray
+        if: steps.cache-engines.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .engines /tmp/dl
+
+          # Download sing-box
+          SB_URL="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz"
+          echo "Downloading sing-box from ${SB_URL}..."
+          curl -fsSL --retry 3 "${SB_URL}" -o /tmp/dl/sing-box.tar.gz
+          tar -xzf /tmp/dl/sing-box.tar.gz -C /tmp/dl
+          find /tmp/dl -type f -name 'sing-box' -exec mv {} .engines/sing-box \;
+          chmod +x .engines/sing-box
+
+          # Download Xray (for XHTTP nodes)
+          XR_URL="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip"
+          echo "Downloading Xray from ${XR_URL}..."
+          curl -fsSL --retry 3 "${XR_URL}" -o /tmp/dl/xray.zip
+          unzip -q -o /tmp/dl/xray.zip -d /tmp/dl/xray
+          mv /tmp/dl/xray/xray .engines/xray
+          chmod +x .engines/xray
+
+          rm -rf /tmp/dl
+
+      - name: Verify proxy engines
+        shell: bash
+        run: |
+          .engines/sing-box version
+          .engines/xray version | head -n 1
+
+      - name: Run TCP pre-filter + real UDP scan and upload to Cloud Firestore
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIREBASE_PROJECT_ID: ${{ env.FIREBASE_PROJECT_ID }}
+        run: |
+          python scripts/udp_scanner.py \
+            --singbox .engines/sing-box \
+            --xray .engines/xray \
+            --output servers-udp.json \
+            --max-udp-candidates "${{ github.event.inputs.max_udp_candidates || '650' }}" \
+            --max-passed "${{ github.event.inputs.max_passed || '250' }}" \
+            --udp-workers "${{ github.event.inputs.udp_workers || '24' }}" \
+            --firebase-project "${{ env.FIREBASE_PROJECT_ID }}" \
+            --firestore-collection "${{ env.FIRESTORE_COLLECTION }}" \
+            --firestore-doc "${{ env.FIRESTORE_DOC }}" \
+            --upload-firestore
+
+      - name: Print scan summary
+        if: always() && hashFiles('servers-udp.json') != ''
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          with open("servers-udp.json", encoding="utf-8") as f:
+              data = json.load(f)
+          print(f"Updated (UTC): {data['updated_at']}")
+          print(f"Raw: {data['total_raw']} | Deduped (IP:Port): {data['total_deduped']} | TCP Alive: {data['total_tcp_alive']}")
+          print(f"Probed UDP: {data['total_scanned']} | Passed UDP: {data['total_udp_passed']}")
+          print(f"Sources: {data['sources']}")
+          PY
+
+      - name: Upload ephemeral scan artifact (debug only, no git commit)
+        if: always() && hashFiles('servers-udp.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: servers-udp-json
+          path: servers-udp.json
+          retention-days: 1
