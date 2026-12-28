@@ -100,9 +100,15 @@ CLASH_YAML_MIRRORS = [
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) VPNGS-CloudScanner/1.0"
 STUN_HOST = "stun.l.google.com"
 STUN_PORT = 19302
-UDP_BURST_COUNT = 10
-UDP_BURST_MAX_LOSS_PERCENT = 10.0
+STUN_SAMPLE_COUNT = 6
+STUN_MIN_SAMPLES = 4
+UDP_BURST_COUNT = 20
+UDP_BURST_MAX_LOSS_PERCENT = 5.0
 UNSTABLE_JITTER_MS = 50.0
+UNSTABLE_AVG_JITTER_MS = 25.0
+REVERIFY_PAUSE_S = 1.2
+REVERIFY_PROBES = 3
+REVERIFY_MIN_OK = 2
 
 UDP_TRANSPORT_PROTOCOLS = {"hysteria2", "tuic", "wireguard"}
 
@@ -143,10 +149,12 @@ class ServerEntry:
     udp_passed: bool = False
     udp_latency_ms: Optional[float] = None
     udp_jitter_ms: Optional[float] = None
+    udp_max_jitter_ms: Optional[float] = None
     udp_loss_percent: Optional[float] = None
     udp_samples: int = 0
     burst_sent: int = 0
     burst_received: int = 0
+    reverify_ok: int = 0
     unstable: bool = False
 
     @property
@@ -1091,9 +1099,9 @@ def socks5_udp_stun_probe(socks_port: int, stun_ip: str, stun_port: int = STUN_P
             relay_ip = "127.0.0.1"
         relay = (relay_ip, relay_port)
 
-        # Warmup (-1) + 3 measured samples
+        # Warmup (-1) + STUN_SAMPLE_COUNT measured RTT samples
         timings: List[float] = []
-        for sample in (-1, 0, 1, 2):
+        for sample in range(-1, STUN_SAMPLE_COUNT):
             tx_id = os.urandom(12)
             pkt = build_stun_socks5_datagram(stun_ip_bytes, stun_port, tx_id)
             udp.settimeout(0.85)
@@ -1114,13 +1122,13 @@ def socks5_udp_stun_probe(socks_port: int, stun_ip: str, stun_port: int = STUN_P
                 pass
             if sample == 1 and not timings:
                 return None
-            if sample in (0, 1):
+            if 0 <= sample < STUN_SAMPLE_COUNT - 1:
                 time.sleep(0.08)
 
-        if len(timings) < 2:
+        if len(timings) < STUN_MIN_SAMPLES:
             return None
 
-        # 10-packet UDP burst phase
+        # 20-packet UDP burst phase (strict max 5% loss => at most 1 lost packet)
         tx_ids = [os.urandom(12) for _ in range(UDP_BURST_COUNT)]
         sent_at: List[float] = []
         for tx_id in tx_ids:
@@ -1130,7 +1138,7 @@ def socks5_udp_stun_probe(socks_port: int, stun_ip: str, stun_port: int = STUN_P
             except OSError:
                 pass
 
-        window_s = max(0.9, min(2.0, (min(timings) * 3.0) / 1000.0))
+        window_s = max(1.0, min(2.4, (min(timings) * 4.0) / 1000.0))
         deadline = time.perf_counter() + window_s
         answered = [False] * UDP_BURST_COUNT
         burst_rtts: List[float] = []
@@ -1156,21 +1164,59 @@ def socks5_udp_stun_probe(socks_port: int, stun_ip: str, stun_port: int = STUN_P
         if loss_pct > UDP_BURST_MAX_LOSS_PERCENT:
             return None
 
+        # Second verification round after a short pause to catch flaky tunnels
+        # that stall or drop right after a burst.
+        time.sleep(REVERIFY_PAUSE_S)
+        reverify_ok = 0
+        for r_idx in range(REVERIFY_PROBES):
+            tx_id = os.urandom(12)
+            pkt = build_stun_socks5_datagram(stun_ip_bytes, stun_port, tx_id)
+            t0 = time.perf_counter()
+            try:
+                udp.sendto(pkt, relay)
+                while True:
+                    remaining = 0.85 - (time.perf_counter() - t0)
+                    if remaining <= 0:
+                        raise socket.timeout()
+                    udp.settimeout(remaining)
+                    data, _ = udp.recvfrom(2048)
+                    if is_valid_stun_response(data, tx_id):
+                        timings.append((time.perf_counter() - t0) * 1000.0)
+                        reverify_ok += 1
+                        break
+            except (socket.timeout, OSError):
+                pass
+            if r_idx < REVERIFY_PROBES - 1:
+                time.sleep(0.08)
+
+        if reverify_ok < REVERIFY_MIN_OK:
+            return None
+
+        # Classic sequential jitter (mean |RTT[i] - RTT[i-1]|) + total spread.
+        diffs = [abs(timings[i] - timings[i - 1]) for i in range(1, len(timings))]
+        avg_jitter = (sum(diffs) / len(diffs)) if diffs else 0.0
         all_rtts = timings + burst_rtts
         max_jitter = max(all_rtts) - min(all_rtts)
         st = sorted(timings)
         mid = len(st) // 2
         median_ms = st[mid] if len(st) % 2 == 1 else (st[mid - 1] + st[mid]) / 2.0
-        unstable = max_jitter > UNSTABLE_JITTER_MS or len(timings) < 3 or loss_pct > 0.0
+        unstable = (
+            avg_jitter > UNSTABLE_AVG_JITTER_MS
+            or max_jitter > UNSTABLE_JITTER_MS
+            or len(timings) < (STUN_SAMPLE_COUNT + REVERIFY_MIN_OK - 1)
+            or loss_pct > 0.0
+        )
 
         return {
             "passed": True,
             "latency_ms": round(median_ms, 1),
-            "jitter_ms": round(max_jitter, 1),
+            "jitter_ms": round(avg_jitter, 1),
+            "max_jitter_ms": round(max_jitter, 1),
             "loss_percent": round(loss_pct, 1),
             "samples": len(timings),
             "burst_sent": UDP_BURST_COUNT,
             "burst_received": len(burst_rtts),
+            "reverify_ok": reverify_ok,
             "unstable": unstable,
         }
     except Exception:
@@ -1436,9 +1482,9 @@ def main() -> int:
     parser.add_argument("--singbox", default=shutil.which("sing-box") or "sing-box")
     parser.add_argument("--xray", default=shutil.which("xray") or "")
     parser.add_argument("--output", default="servers-udp.json")
-    parser.add_argument("--max-udp-candidates", type=int, default=650)
+    parser.add_argument("--max-udp-candidates", type=int, default=450)
     parser.add_argument("--max-passed", type=int, default=250)
-    parser.add_argument("--udp-workers", type=int, default=24)
+    parser.add_argument("--udp-workers", type=int, default=16)
     parser.add_argument("--tcp-timeout", type=float, default=1.8)
     parser.add_argument("--tcp-concurrency", type=int, default=350)
     parser.add_argument("--upload-firestore", action="store_true")
@@ -1521,10 +1567,12 @@ def main() -> int:
                     srv.udp_passed = True
                     srv.udp_latency_ms = res["latency_ms"]
                     srv.udp_jitter_ms = res["jitter_ms"]
+                    srv.udp_max_jitter_ms = res.get("max_jitter_ms", res["jitter_ms"])
                     srv.udp_loss_percent = res["loss_percent"]
                     srv.udp_samples = res["samples"]
                     srv.burst_sent = res["burst_sent"]
                     srv.burst_received = res["burst_received"]
+                    srv.reverify_ok = res.get("reverify_ok", 0)
                     srv.unstable = res["unstable"]
                     passed.append(srv)
                 if done % 50 == 0 or done == len(candidates):
@@ -1536,12 +1584,12 @@ def main() -> int:
 
     print(f"[UDP] Finished in {time.perf_counter() - t_udp:.1f}s: {len(passed)} passed out of {len(candidates)} probed.")
 
-    # Sort stable first, then lowest latency, then lowest jitter
+    # Prioritize stability before upload: stable -> lowest loss -> lowest avg jitter -> lowest latency
     passed.sort(key=lambda s: (
         1 if s.unstable else 0,
         s.udp_loss_percent if s.udp_loss_percent is not None else 100.0,
-        s.udp_latency_ms if s.udp_latency_ms is not None else 99999.0,
         s.udp_jitter_ms if s.udp_jitter_ms is not None else 99999.0,
+        s.udp_latency_ms if s.udp_latency_ms is not None else 99999.0,
     ))
     assign_clean_names(passed)
 
@@ -1563,10 +1611,12 @@ def main() -> int:
                 "passed": True,
                 "latency_ms": s.udp_latency_ms,
                 "jitter_ms": s.udp_jitter_ms,
+                "max_jitter_ms": s.udp_max_jitter_ms,
                 "loss_percent": s.udp_loss_percent,
                 "samples": s.udp_samples,
                 "burst_sent": s.burst_sent,
                 "burst_received": s.burst_received,
+                "reverify_ok": s.reverify_ok,
                 "unstable": s.unstable,
             },
         })
