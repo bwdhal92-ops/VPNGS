@@ -5,7 +5,7 @@ CLASH_YAML_MIRRORS = [
     "https://gh-proxy.com/https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/clash.yaml",
 ]
 
-EXTRA_SOURCES: List[Tuple[str, str, List[str]]] = [
+EXTRA_SOURCES = [
     ("MatinAll", "VPNGS 6", [
         "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/all_sub.txt",
         "https://cdn.jsdelivr.net/gh/MatinGhanbari/v2ray-configs@main/subscriptions/v2ray/all_sub.txt",
