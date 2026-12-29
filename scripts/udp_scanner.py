@@ -27,10 +27,12 @@ import random
 import re
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -100,6 +102,12 @@ CLASH_YAML_MIRRORS = [
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) VPNGS-CloudScanner/1.0"
 STUN_HOST = "stun.l.google.com"
 STUN_PORT = 19302
+STUN_ALT_HOST = "stun.cloudflare.com"
+STUN_ALT_PORT = 3478
+MIN_BURST_SPEED_MBPS = 1.0
+BURST_SPEED_BYTES = 512 * 1024
+BURST_SPEED_TIMEOUT_S = 10.0
+HISTORY_SCORE_FULL_STREAK = 12
 STUN_SAMPLE_COUNT = 6
 STUN_MIN_SAMPLES = 4
 UDP_BURST_COUNT = 20
@@ -157,6 +165,18 @@ class ServerEntry:
     burst_received: int = 0
     reverify_ok: int = 0
     unstable: bool = False
+    exit_ip: str = ""
+    exit_country_code: str = ""
+    exit_country: str = ""
+    http_status: Optional[int] = None
+    http_ttfb_ms: Optional[float] = None
+    tls_ms: Optional[float] = None
+    dns_ms: Optional[float] = None
+    bufferbloat_ms: Optional[float] = None
+    nat_type: str = "unknown"
+    speed_mbps: Optional[float] = None
+    streak: int = 1
+    history_score: float = 0.0
 
     @property
     def is_cloudflare(self) -> bool:
@@ -1272,6 +1292,518 @@ def socks5_udp_stun_probe(socks_port: int, stun_ip: str, stun_port: int = STUN_P
             pass
 
 
+# ---------------------------------------------------------------------------
+# Post-STUN checks through the same local SOCKS5 tunnel:
+#   exit IP/GeoIP, HTTP TTFB, NAT type, short burst speed.
+# ---------------------------------------------------------------------------
+def _socks5_open(socks_port: int, host: str, port: int, timeout: float = 4.0) -> socket.socket:
+    s = socket.create_connection(("127.0.0.1", socks_port), timeout=timeout)
+    try:
+        s.settimeout(timeout)
+        s.sendall(b"\x05\x01\x00")
+        if recv_exact(s, 2) != b"\x05\x00":
+            raise ConnectionError("SOCKS5 auth rejected")
+        host_b = host.encode("ascii", errors="ignore")
+        req = bytearray([0x05, 0x01, 0x00, 0x03, len(host_b)])
+        req.extend(host_b)
+        req.extend(bytes([(port >> 8) & 0xFF, port & 0xFF]))
+        s.sendall(bytes(req))
+        reply = recv_exact(s, 4)
+        if reply[0] != 0x05 or reply[1] != 0x00:
+            raise ConnectionError(f"SOCKS5 connect failed: {reply[1]}")
+        atyp = reply[3]
+        if atyp == 0x01:
+            recv_exact(s, 4)
+        elif atyp == 0x04:
+            recv_exact(s, 16)
+        elif atyp == 0x03:
+            recv_exact(s, recv_exact(s, 1)[0])
+        else:
+            raise ConnectionError("SOCKS5 bad address type")
+        recv_exact(s, 2)
+        return s
+    except Exception:
+        try:
+            s.close()
+        except Exception:
+            pass
+        raise
+
+
+def http_via_socks(
+    socks_port: int,
+    host: str,
+    path: str,
+    scheme: str = "http",
+    port: Optional[int] = None,
+    timeout: float = 5.0,
+    max_bytes: int = 1024 * 1024,
+) -> Optional[Dict[str, Any]]:
+    """Minimal HTTP(S) GET through the local SOCKS5 proxy. Returns status,
+    headers/body preview and first-byte (TTFB) latency in milliseconds."""
+    dest_port = port or (443 if scheme == "https" else 80)
+    started = time.perf_counter()
+    try:
+        s = _socks5_open(socks_port, host, dest_port, timeout=timeout)
+        try:
+            if scheme == "https":
+                ctx = ssl.create_default_context()
+                s = ctx.wrap_socket(s, server_hostname=host)
+            s.settimeout(timeout)
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                "User-Agent: VPNGS-CloudScanner/1.0\r\n"
+                "Accept: */*\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            send_at = time.perf_counter()
+            s.sendall(req)
+            first_byte_at: Optional[float] = None
+            buf = bytearray()
+            while len(buf) < max_bytes:
+                chunk = s.recv(min(65536, max_bytes - len(buf)))
+                if not chunk:
+                    break
+                if first_byte_at is None:
+                    first_byte_at = time.perf_counter()
+                buf.extend(chunk)
+                if b"\r\n\r\n" in buf and len(buf) > 4096 and max_bytes <= 65536:
+                    break
+            if not buf:
+                return None
+            header_end = buf.find(b"\r\n\r\n")
+            head = bytes(buf[:header_end if header_end >= 0 else len(buf)]).decode("iso-8859-1", errors="ignore")
+            lines = head.split("\r\n")
+            status = 0
+            parts = lines[0].split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                status = int(parts[1])
+            body = bytes(buf[header_end + 4:]) if header_end >= 0 else b""
+            ttfb_ms = ((first_byte_at or time.perf_counter()) - send_at) * 1000.0
+            total_s = max(1e-6, time.perf_counter() - send_at)
+            return {
+                "status": status,
+                "headers": lines[1:],
+                "body": body,
+                "ttfb_ms": round(ttfb_ms, 1),
+                "elapsed_s": total_s,
+                "bytes": len(body),
+            }
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+    except Exception:
+        return None
+
+
+def fetch_exit_info(socks_port: int) -> Tuple[str, str]:
+    """Real exit IP and country code observed from outside through the tunnel."""
+    trace = http_via_socks(socks_port, "www.cloudflare.com", "/cdn-cgi/trace", scheme="https", timeout=5.0)
+    if trace and trace["status"] == 200:
+        text = trace["body"].decode("utf-8", errors="ignore")
+        data: Dict[str, str] = {}
+        for line in text.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                data[k.strip()] = v.strip()
+        ip = data.get("ip", "")
+        loc = data.get("loc", "").lower()
+        if ip and loc and loc != "xx":
+            return ip, loc
+        if ip:
+            # Cloudflare hides loc for some IPs; ask ip-api from the same exit.
+            api = http_via_socks(socks_port, "ip-api.com", "/json/?fields=status,countryCode,country,query", timeout=4.0)
+            if api and api["status"] == 200:
+                try:
+                    obj = json.loads(api["body"].decode("utf-8", errors="ignore"))
+                    if obj.get("countryCode"):
+                        return ip, str(obj["countryCode"]).lower()
+                except Exception:
+                    pass
+            return ip, ""
+    api = http_via_socks(socks_port, "ip-api.com", "/json/?fields=status,countryCode,country,query", timeout=4.0)
+    if api and api["status"] == 200:
+        try:
+            obj = json.loads(api["body"].decode("utf-8", errors="ignore"))
+            ip = str(obj.get("query") or "")
+            cc = str(obj.get("countryCode") or "").lower()
+            if ip:
+                return ip, cc
+        except Exception:
+            pass
+    return "", ""
+
+
+def parse_stun_mapped(packet: bytes) -> Optional[Tuple[str, int]]:
+    """Extract XOR-MAPPED-ADDRESS from a SOCKS5-framed STUN response."""
+    if len(packet) < 30:
+        return None
+    atyp = packet[3]
+    if atyp == 0x01:
+        offset = 10
+    elif atyp == 0x04:
+        offset = 22
+    elif atyp == 0x03:
+        offset = 7 + packet[4]
+    else:
+        return None
+    stun = packet[offset:]
+    if len(stun) < 20:
+        return None
+    magic = b"\x21\x12\xA4\x42"
+    pos = 20
+    while pos + 4 <= len(stun):
+        attr_type = (stun[pos] << 8) | stun[pos + 1]
+        attr_len = (stun[pos + 2] << 8) | stun[pos + 3]
+        value = stun[pos + 4:pos + 4 + attr_len]
+        if len(value) < attr_len:
+            break
+        if attr_type == 0x0020 and attr_len >= 8:  # XOR-MAPPED-ADDRESS
+            fam = value[1]
+            xport = ((value[2] << 8) | value[3]) ^ 0x2112
+            if fam == 0x01 and attr_len >= 8:
+                raw_ip = bytes(b ^ m for b, m in zip(value[4:8], magic))
+                return socket.inet_ntoa(raw_ip), xport
+            if fam == 0x02 and attr_len >= 20:
+                return None, xport
+        pos += 4 + attr_len
+    return None
+
+
+def detect_nat_type(socks_port: int, stun_targets: Sequence[Tuple[str, int]]) -> str:
+    """Endpoint-independent mapping => full_cone; different mapped ports for
+    two destinations => symmetric. Needs two reachable STUN servers.
+    Restricted cone cannot be separated from full cone without an external
+    sender, so it is reported as full_cone."""
+    ctrl = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ctrl.settimeout(2.5)
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("127.0.0.1", 0))
+    try:
+        ctrl.connect(("127.0.0.1", socks_port))
+        ctrl.sendall(b"\x05\x01\x00")
+        if recv_exact(ctrl, 2) != b"\x05\x00":
+            return "unknown"
+        ctrl.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+        reply = recv_exact(ctrl, 4)
+        if reply[0] != 0x05 or reply[1] != 0x00:
+            return "unknown"
+        atyp = reply[3]
+        if atyp == 0x01:
+            relay_ip = socket.inet_ntoa(recv_exact(ctrl, 4))
+        elif atyp == 0x03:
+            dlen = recv_exact(ctrl, 1)[0]
+            relay_ip = socket.gethostbyname(recv_exact(ctrl, dlen).decode("ascii", errors="ignore"))
+        else:
+            return "unknown"
+        pb = recv_exact(ctrl, 2)
+        relay_port = (pb[0] << 8) | pb[1]
+        if relay_ip == "0.0.0.0":
+            relay_ip = "127.0.0.1"
+        relay = (relay_ip, relay_port)
+        mapping: List[Tuple[str, int]] = []
+        for target_ip, target_port in stun_targets:
+            if not target_ip:
+                continue
+            tx_id = os.urandom(12)
+            pkt = build_stun_socks5_datagram(socket.inet_aton(target_ip), target_port, tx_id)
+            udp.settimeout(0.85)
+            try:
+                udp.sendto(pkt, relay)
+                t0 = time.perf_counter()
+                while time.perf_counter() - t0 < 0.85:
+                    data, _ = udp.recvfrom(2048)
+                    if is_valid_stun_response(data, tx_id):
+                        mapped = parse_stun_mapped(data)
+                        if mapped:
+                            mapping.append(mapped)
+                        break
+            except (socket.timeout, OSError):
+                continue
+            time.sleep(0.05)
+        if len(mapping) < 2:
+            return "unknown"
+        return "full_cone" if mapping[0] == mapping[1] else "symmetric"
+    except Exception:
+        return "unknown"
+    finally:
+        try:
+            udp.close()
+        except Exception:
+            pass
+        try:
+            ctrl.close()
+        except Exception:
+            pass
+
+
+def _socks5_udp_assoc(socks_port: int, timeout: float = 2.5) -> Tuple[socket.socket, socket.socket, Tuple[str, int]]:
+    ctrl = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ctrl.settimeout(timeout)
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("127.0.0.1", 0))
+    try:
+        ctrl.connect(("127.0.0.1", socks_port))
+        ctrl.sendall(b"\x05\x01\x00")
+        if recv_exact(ctrl, 2) != b"\x05\x00":
+            raise ConnectionError("SOCKS5 auth rejected")
+        ctrl.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+        reply = recv_exact(ctrl, 4)
+        if reply[0] != 0x05 or reply[1] != 0x00:
+            raise ConnectionError("SOCKS5 UDP associate failed")
+        atyp = reply[3]
+        if atyp == 0x01:
+            relay_ip = socket.inet_ntoa(recv_exact(ctrl, 4))
+        elif atyp == 0x03:
+            dlen = recv_exact(ctrl, 1)[0]
+            relay_ip = socket.gethostbyname(recv_exact(ctrl, dlen).decode("ascii", errors="ignore"))
+        else:
+            raise ConnectionError("SOCKS5 bad relay address")
+        pb = recv_exact(ctrl, 2)
+        relay_port = (pb[0] << 8) | pb[1]
+        if relay_ip == "0.0.0.0":
+            relay_ip = "127.0.0.1"
+        if relay_port == 0:
+            raise ConnectionError("SOCKS5 zero relay port")
+        return ctrl, udp, (relay_ip, relay_port)
+    except Exception:
+        try:
+            udp.close()
+        except Exception:
+            pass
+        try:
+            ctrl.close()
+        except Exception:
+            pass
+        raise
+
+
+def _dns_packet(host: str, tx_id: bytes) -> bytes:
+    q = bytearray(tx_id)
+    q += b"\x01\x00"  # standard query, recursion desired
+    q += b"\x00\x01\x00\x00\x00\x00\x00\x00"
+    for label in host.split("."):
+        b = label.encode("ascii")
+        q.append(len(b))
+        q.extend(b)
+    q += b"\x00\x00\x01\x00\x01"  # QTYPE A, QCLASS IN
+    return bytes(q)
+
+
+def check_dns_via_socks(socks_port: int, host: str = "www.google.com") -> Optional[float]:
+    """Resolve a domain through the tunnel using UDP DNS and return ms."""
+    try:
+        ctrl, udp, relay = _socks5_udp_assoc(socks_port)
+    except Exception:
+        return None
+    try:
+        for dns_ip in ("1.1.1.1", "8.8.8.8"):
+            tx_id = os.urandom(2)
+            query = _dns_packet(host, tx_id)
+            header = bytearray(10)
+            header[3] = 0x01
+            header[4:8] = socket.inet_aton(dns_ip)
+            header[8] = 0
+            header[9] = 53
+            pkt = bytes(header) + query
+            t0 = time.perf_counter()
+            try:
+                udp.sendto(pkt, relay)
+                while time.perf_counter() - t0 < 1.2:
+                    udp.settimeout(max(0.05, 1.2 - (time.perf_counter() - t0)))
+                    data, _ = udp.recvfrom(2048)
+                    atyp = data[3] if len(data) > 3 else 0
+                    off = 10 if atyp == 0x01 else (22 if atyp == 0x04 else (7 + data[4] if atyp == 0x03 and len(data) > 4 else len(data)))
+                    stun = data[off:]
+                    if len(stun) >= 12 and stun[:2] == tx_id and (stun[2] & 0x80) and (stun[3] & 0x0F) == 0:
+                        return round((time.perf_counter() - t0) * 1000.0, 1)
+            except (socket.timeout, OSError):
+                continue
+        return None
+    finally:
+        try:
+            udp.close()
+        except Exception:
+            pass
+        try:
+            ctrl.close()
+        except Exception:
+            pass
+
+
+def measure_tls_handshake(socks_port: int, host: str = "www.cloudflare.com", port: int = 443) -> Optional[float]:
+    """Time a full TLS handshake through the tunnel (TCP + TLS)."""
+    t0 = time.perf_counter()
+    try:
+        s = _socks5_open(socks_port, host, port, timeout=4.0)
+        try:
+            ctx = ssl.create_default_context()
+            s = ctx.wrap_socket(s, server_hostname=host)
+            return round((time.perf_counter() - t0) * 1000.0, 1)
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+    except Exception:
+        return None
+
+
+def _stun_rtts_during_socks(socks_port: int, stun_ip: str, count: int = 5, timeout: float = 0.7) -> List[float]:
+    try:
+        ctrl, udp, relay = _socks5_udp_assoc(socks_port)
+    except Exception:
+        return []
+    rtts: List[float] = []
+    try:
+        ip_b = socket.inet_aton(stun_ip)
+        for i in range(count):
+            tx_id = os.urandom(12)
+            pkt = build_stun_socks5_datagram(ip_b, STUN_PORT, tx_id)
+            t0 = time.perf_counter()
+            try:
+                udp.sendto(pkt, relay)
+                while time.perf_counter() - t0 < timeout:
+                    udp.settimeout(max(0.05, timeout - (time.perf_counter() - t0)))
+                    data, _ = udp.recvfrom(2048)
+                    if is_valid_stun_response(data, tx_id):
+                        rtts.append((time.perf_counter() - t0) * 1000.0)
+                        break
+            except (socket.timeout, OSError):
+                pass
+            if i < count - 1:
+                time.sleep(0.08)
+        return rtts
+    finally:
+        try:
+            udp.close()
+        except Exception:
+            pass
+        try:
+            ctrl.close()
+        except Exception:
+            pass
+
+
+def measure_speed_and_bloat(
+    socks_port: int, stun_ip: str, idle_latency_ms: Optional[float]
+) -> Optional[Dict[str, Optional[float]]]:
+    """Download ~512 KB through the tunnel and probe STUN latency while the
+    download is running. Returns Mbps and bufferbloat (loaded RTT - idle RTT)."""
+    result: Dict[str, Any] = {"speed_mbps": None, "bufferbloat_ms": None, "bloat_max_ms": None}
+    host = "speed.cloudflare.com"
+    path = f"/__down?bytes={BURST_SPEED_BYTES}"
+    # Reader thread: only records bytes/elapsed, never touches the probe socket.
+    state: Dict[str, Any] = {"bytes": 0, "elapsed": 0.0, "status": 0, "started": False, "done": False}
+
+    def download() -> None:
+        try:
+            s = _socks5_open(socks_port, host, 443, timeout=6.0)
+            try:
+                ctx = ssl.create_default_context()
+                s = ctx.wrap_socket(s, server_hostname=host)
+                s.settimeout(BURST_SPEED_TIMEOUT_S)
+                req = (
+                    f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
+                    "User-Agent: VPNGS-CloudScanner/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+                ).encode("ascii")
+                send_at = time.perf_counter()
+                state["started"] = True
+                s.sendall(req)
+                first = True
+                header_end = -1
+                head = b""
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    if first:
+                        head += chunk
+                        if b"\r\n\r\n" in head:
+                            header_end = head.find(b"\r\n\r\n")
+                            parts = head[:header_end].split(b"\r\n", 1)[0].split()
+                            if len(parts) >= 2 and parts[1].isdigit():
+                                state["status"] = int(parts[1])
+                            state["bytes"] += max(0, len(head) - header_end - 4)
+                            state["elapsed"] = max(1e-6, time.perf_counter() - send_at)
+                            first = False
+                        continue
+                    state["bytes"] += len(chunk)
+                    state["elapsed"] = max(1e-6, time.perf_counter() - send_at)
+                    if state["bytes"] >= BURST_SPEED_BYTES:
+                        break
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            state["done"] = True
+
+    t = threading.Thread(target=download, daemon=True)
+    t.start()
+    # Wait briefly for the download to start, then sample latency while loaded.
+    deadline = time.perf_counter() + 1.0
+    while not state["started"] and not state["done"] and time.perf_counter() < deadline:
+        time.sleep(0.01)
+    loaded_rtts: List[float] = []
+    if state["started"]:
+        loaded_rtts = _stun_rtts_during_socks(socks_port, stun_ip, count=5)
+    t.join(timeout=BURST_SPEED_TIMEOUT_S + 2.0)
+    if state["status"] != 200 or state["bytes"] < 16384 or state["elapsed"] <= 0:
+        return None
+    mbps = (state["bytes"] * 8.0) / (state["elapsed"] * 1_000_000.0)
+    result["speed_mbps"] = round(mbps, 2)
+    if loaded_rtts and idle_latency_ms is not None:
+        loaded_sorted = sorted(loaded_rtts)
+        loaded_med = loaded_sorted[len(loaded_sorted) // 2]
+        bloat = max(0.0, loaded_med - idle_latency_ms)
+        result["bufferbloat_ms"] = round(bloat, 1)
+        result["bloat_max_ms"] = round(max(0.0, max(loaded_rtts) - idle_latency_ms), 1)
+    return result
+
+
+def run_post_udp_checks(
+    socks_port: int, stun_targets: Sequence[Tuple[str, int]], stun_ip: str, idle_latency_ms: Optional[float]
+) -> Optional[Dict[str, Any]]:
+    # HTTP TTFB check: must open a real HTTP 204 through the tunnel.
+    http_res = http_via_socks(socks_port, "cp.cloudflare.com", "/generate_204", timeout=5.0, max_bytes=4096)
+    if not http_res or http_res["status"] != 204:
+        return None
+    # DNS must resolve through the tunnel (dead DNS breaks browsing/game launchers).
+    dns_ms = check_dns_via_socks(socks_port)
+    if dns_ms is None:
+        return None
+    # Full TLS handshake confirms encrypted connections work and are not throttled.
+    tls_ms = measure_tls_handshake(socks_port)
+    if tls_ms is None:
+        return None
+    exit_ip, exit_cc = fetch_exit_info(socks_port)
+    nat_type = detect_nat_type(socks_port, stun_targets)
+    speed_info = measure_speed_and_bloat(socks_port, stun_ip, idle_latency_ms)
+    if not speed_info or speed_info["speed_mbps"] is None:
+        return None
+    if speed_info["speed_mbps"] < MIN_BURST_SPEED_MBPS:
+        return None
+    return {
+        "http_status": http_res["status"],
+        "http_ttfb_ms": http_res["ttfb_ms"],
+        "dns_ms": dns_ms,
+        "tls_ms": tls_ms,
+        "bufferbloat_ms": speed_info["bufferbloat_ms"],
+        "bloat_max_ms": speed_info["bloat_max_ms"],
+        "exit_ip": exit_ip,
+        "exit_country_code": exit_cc,
+        "nat_type": nat_type,
+        "speed_mbps": speed_info["speed_mbps"],
+    }
+
+
 def wait_for_port(port: int, proc: subprocess.Popen, timeout_s: float = 2.8) -> bool:
     deadline = time.perf_counter() + timeout_s
     while time.perf_counter() < deadline:
@@ -1291,6 +1823,7 @@ def probe_single_server(
     xray_bin: Optional[str],
     stun_ip: str,
     tmp_dir: str,
+    stun_targets: Optional[Sequence[Tuple[str, int]]] = None,
 ) -> Optional[Dict[str, Any]]:
     socks_port = get_free_port()
     use_xray = e.requires_xray and xray_bin is not None
@@ -1309,7 +1842,16 @@ def probe_single_server(
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if not wait_for_port(socks_port, proc, timeout_s=2.8):
             return None
-        return socks5_udp_stun_probe(socks_port, stun_ip)
+        res = socks5_udp_stun_probe(socks_port, stun_ip, stun_port=STUN_PORT)
+        if not res:
+            return None
+        extras = run_post_udp_checks(
+            socks_port, stun_targets or [(stun_ip, STUN_PORT)], stun_ip, res.get("latency_ms")
+        )
+        if not extras:
+            return None
+        res.update(extras)
+        return res
     except Exception:
         return None
     finally:
@@ -1441,6 +1983,58 @@ def _firestore_delete_doc(base_url: str, collection: str, doc_id: str, headers: 
         pass
 
 
+def load_previous_streaks(
+    project_id: str,
+    collection: str = "vpngs",
+    doc_id: str = "udp_servers",
+) -> Dict[str, int]:
+    """Read the previous run's server list from Firestore and return
+    id -> consecutive-runs streak (old lists without streak count as 1)."""
+    try:
+        headers, sa_project_id = _get_firestore_auth_headers()
+        effective_project = (project_id or sa_project_id or DEFAULT_FIREBASE_PROJECT_ID).strip()
+        base_url = f"https://firestore.googleapis.com/v1/projects/{effective_project}/databases/(default)/documents"
+        resp = requests.get(f"{base_url}/{collection}/{doc_id}", headers=headers, timeout=20)
+        if resp.status_code != 200:
+            return {}
+        fields = resp.json().get("fields") or {}
+        def read_str(key: str) -> str:
+            return str((fields.get(key) or {}).get("stringValue") or "")
+        payload_json = read_str("payload_json")
+        chunk_count = int((fields.get("chunk_count") or {}).get("integerValue") or 0)
+        servers: List[Dict[str, Any]] = []
+        if payload_json:
+            servers = json.loads(payload_json)
+        elif chunk_count > 0:
+            for idx in range(chunk_count):
+                ch = requests.get(
+                    f"{base_url}/{collection}/{doc_id}_chunk_{idx}", headers=headers, timeout=20
+                )
+                if ch.status_code != 200:
+                    continue
+                ch_fields = ch.json().get("fields") or {}
+                chunk_json = str((ch_fields.get("payload_json") or {}).get("stringValue") or "")
+                if chunk_json:
+                    servers.extend(json.loads(chunk_json))
+        streaks: Dict[str, int] = {}
+        for srv in servers:
+            if not isinstance(srv, dict):
+                continue
+            sid = str(srv.get("id") or "")
+            if not sid:
+                continue
+            raw = srv.get("streak")
+            try:
+                streaks[sid] = max(0, int(raw)) if raw is not None else 1
+            except (TypeError, ValueError):
+                streaks[sid] = 1
+        print(f"[History] Loaded streaks for {len(streaks)} previous servers.")
+        return streaks
+    except Exception as exc:
+        print(f"[History][WARN] Could not read previous streaks: {exc.__class__.__name__}")
+        return {}
+
+
 def upload_to_firestore(
     payload: Dict[str, Any],
     project_id: str,
@@ -1541,6 +2135,14 @@ def main() -> int:
 
     stun_ip = socket.gethostbyname(STUN_HOST)
     print(f"[Init] STUN server {STUN_HOST} -> {stun_ip}:{STUN_PORT}")
+    stun_targets: List[Tuple[str, int]] = [(stun_ip, STUN_PORT)]
+    try:
+        alt_stun_ip = socket.gethostbyname(STUN_ALT_HOST)
+        if alt_stun_ip:
+            stun_targets.append((alt_stun_ip, STUN_ALT_PORT))
+            print(f"[Init] NAT STUN server {STUN_ALT_HOST} -> {alt_stun_ip}:{STUN_ALT_PORT}")
+    except OSError:
+        print("[Init][WARN] Alternate STUN server unavailable; NAT type will be unknown.")
 
     feed_text = fetch_all_sources()
     if not feed_text.strip():
@@ -1592,7 +2194,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="vpngs_udp_") as tmp_dir:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.udp_workers) as ex:
             future_map = {
-                ex.submit(probe_single_server, srv, args.singbox, xray_bin, stun_ip, tmp_dir): srv
+                ex.submit(probe_single_server, srv, args.singbox, xray_bin, stun_ip, tmp_dir, stun_targets): srv
                 for srv in candidates
             }
             done = 0
@@ -1614,6 +2216,20 @@ def main() -> int:
                     srv.burst_received = res["burst_received"]
                     srv.reverify_ok = res.get("reverify_ok", 0)
                     srv.unstable = res["unstable"]
+                    srv.exit_ip = res.get("exit_ip") or ""
+                    srv.exit_country_code = (res.get("exit_country_code") or "").lower()
+                    srv.exit_country = COUNTRY_NAMES.get(srv.exit_country_code, srv.exit_country_code.upper())
+                    # Prefer the real exit country over the name/remark guess.
+                    if srv.exit_country_code:
+                        srv.country_code = srv.exit_country_code
+                        srv.country = srv.exit_country
+                    srv.http_status = res.get("http_status")
+                    srv.http_ttfb_ms = res.get("http_ttfb_ms")
+                    srv.dns_ms = res.get("dns_ms")
+                    srv.tls_ms = res.get("tls_ms")
+                    srv.bufferbloat_ms = res.get("bufferbloat_ms")
+                    srv.nat_type = res.get("nat_type") or "unknown"
+                    srv.speed_mbps = res.get("speed_mbps")
                     passed.append(srv)
                 if done % 50 == 0 or done == len(candidates):
                     print(f"[UDP] Progress: {done}/{len(candidates)} checked, {len(passed)} passed")
@@ -1624,14 +2240,39 @@ def main() -> int:
 
     print(f"[UDP] Finished in {time.perf_counter() - t_udp:.1f}s: {len(passed)} passed out of {len(candidates)} probed.")
 
-    # Prioritize stability before upload: stable -> lowest loss -> lowest avg jitter -> lowest latency
+    # Prioritize stability before upload: stable -> full cone -> lowest loss
+    # -> fastest burst speed -> lowest avg jitter -> lowest latency.
     passed.sort(key=lambda s: (
         1 if s.unstable else 0,
+        0 if s.nat_type == "full_cone" else (1 if s.nat_type == "unknown" else 2),
         s.udp_loss_percent if s.udp_loss_percent is not None else 100.0,
+        s.bufferbloat_ms if s.bufferbloat_ms is not None else 9999.0,
+        -(s.speed_mbps if s.speed_mbps is not None else 0.0),
         s.udp_jitter_ms if s.udp_jitter_ms is not None else 99999.0,
         s.udp_latency_ms if s.udp_latency_ms is not None else 99999.0,
     ))
+    # Real dedupe by exit IP: two links behind the same exit must not both ship.
+    unique_passed: List[ServerEntry] = []
+    seen_exit_ips: Set[str] = set()
+    for s in passed:
+        if s.exit_ip and s.exit_ip in seen_exit_ips:
+            continue
+        if s.exit_ip:
+            seen_exit_ips.add(s.exit_ip)
+        unique_passed.append(s)
+    if len(unique_passed) != len(passed):
+        print(f"[Dedupe] Removed {len(passed) - len(unique_passed)} duplicate exit-IP servers.")
+    passed = unique_passed
     assign_clean_names(passed)
+
+    prev_streaks: Dict[str, int] = {}
+    if args.upload_firestore:
+        prev_streaks = load_previous_streaks(
+            args.firebase_project, args.firestore_collection, args.firestore_doc
+        )
+    for s in passed:
+        s.streak = prev_streaks.get(s.stable_id, 0) + 1
+        s.history_score = round(min(1.0, s.streak / HISTORY_SCORE_FULL_STREAK), 3)
 
     source_counts: Dict[str, int] = {}
     output_servers: List[Dict[str, Any]] = []
@@ -1648,6 +2289,20 @@ def main() -> int:
             "host": s.host,
             "port": s.port,
             "link": s.raw_link,
+            "exit_ip": s.exit_ip,
+            "exit_country": s.exit_country,
+            "exit_country_code": s.exit_country_code,
+            "http": {
+                "status": s.http_status,
+                "ttfb_ms": s.http_ttfb_ms,
+                "tls_ms": s.tls_ms,
+                "dns_ms": s.dns_ms,
+            },
+            "bufferbloat_ms": s.bufferbloat_ms,
+            "nat_type": s.nat_type,
+            "speed_mbps": s.speed_mbps,
+            "streak": s.streak,
+            "history_score": s.history_score,
             "udp": {
                 "passed": True,
                 "latency_ms": s.udp_latency_ms,
