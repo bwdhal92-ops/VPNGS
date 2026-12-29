@@ -177,6 +177,11 @@ class ServerEntry:
     speed_mbps: Optional[float] = None
     streak: int = 1
     history_score: float = 0.0
+    runs_seen: int = 1
+    uptime_percent: float = 100.0
+    first_seen: str = ""
+    last_seen: str = ""
+    services: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_cloudflare(self) -> bool:
@@ -1768,6 +1773,37 @@ def measure_speed_and_bloat(
     return result
 
 
+def check_services_via_socks(socks_port: int) -> Dict[str, Dict[str, Any]]:
+    """Informational reachability for Roblox, Discord and YouTube through the
+    tunnel. Never rejects a server: Cloudflare/bot walls can give false failures."""
+    targets = [
+        ("roblox", "www.roblox.com", "/", "https"),
+        ("discord", "discord.com", "/", "https"),
+        ("youtube", "www.youtube.com", "/generate_204", "https"),
+    ]
+
+    def probe(item: Tuple[str, str, str, str]) -> Tuple[str, Dict[str, Any]]:
+        key, host, path, scheme = item
+        res = http_via_socks(socks_port, host, path, scheme=scheme, timeout=4.0, max_bytes=8192)
+        ok = bool(res and 200 <= res["status"] < 500)
+        return key, {
+            "ok": ok,
+            "status": res["status"] if res else 0,
+            "ms": res["ttfb_ms"] if res else None,
+        }
+
+    result: Dict[str, Dict[str, Any]] = {
+        key: {"ok": False, "status": 0, "ms": None} for key, _, _, _ in targets
+    }
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            for key, value in ex.map(probe, targets):
+                result[key] = value
+    except Exception:
+        pass
+    return result
+
+
 def run_post_udp_checks(
     socks_port: int, stun_targets: Sequence[Tuple[str, int]], stun_ip: str, idle_latency_ms: Optional[float]
 ) -> Optional[Dict[str, Any]]:
@@ -1785,6 +1821,7 @@ def run_post_udp_checks(
         return None
     exit_ip, exit_cc = fetch_exit_info(socks_port)
     nat_type = detect_nat_type(socks_port, stun_targets)
+    services = check_services_via_socks(socks_port)
     speed_info = measure_speed_and_bloat(socks_port, stun_ip, idle_latency_ms)
     if not speed_info or speed_info["speed_mbps"] is None:
         return None
@@ -1801,6 +1838,7 @@ def run_post_udp_checks(
         "exit_country_code": exit_cc,
         "nat_type": nat_type,
         "speed_mbps": speed_info["speed_mbps"],
+        "services": services,
     }
 
 
@@ -1983,23 +2021,28 @@ def _firestore_delete_doc(base_url: str, collection: str, doc_id: str, headers: 
         pass
 
 
-def load_previous_streaks(
+def load_previous_history(
     project_id: str,
     collection: str = "vpngs",
     doc_id: str = "udp_servers",
-) -> Dict[str, int]:
+) -> Tuple[Dict[str, Dict[str, Any]], int]:
     """Read the previous run's server list from Firestore and return
-    id -> consecutive-runs streak (old lists without streak count as 1)."""
+    (id -> history dict, previous total runs). Old lists without history count as 1."""
     try:
         headers, sa_project_id = _get_firestore_auth_headers()
         effective_project = (project_id or sa_project_id or DEFAULT_FIREBASE_PROJECT_ID).strip()
         base_url = f"https://firestore.googleapis.com/v1/projects/{effective_project}/databases/(default)/documents"
         resp = requests.get(f"{base_url}/{collection}/{doc_id}", headers=headers, timeout=20)
         if resp.status_code != 200:
-            return {}
+            return {}, 0
         fields = resp.json().get("fields") or {}
         def read_str(key: str) -> str:
             return str((fields.get(key) or {}).get("stringValue") or "")
+        try:
+            prev_total_runs = int((fields.get("total_runs") or {}).get("integerValue") or 0)
+        except (TypeError, ValueError):
+            prev_total_runs = 0
+        prev_updated_at = read_str("updated_at")
         payload_json = read_str("payload_json")
         chunk_count = int((fields.get("chunk_count") or {}).get("integerValue") or 0)
         servers: List[Dict[str, Any]] = []
@@ -2016,23 +2059,39 @@ def load_previous_streaks(
                 chunk_json = str((ch_fields.get("payload_json") or {}).get("stringValue") or "")
                 if chunk_json:
                     servers.extend(json.loads(chunk_json))
-        streaks: Dict[str, int] = {}
+        history: Dict[str, Dict[str, Any]] = {}
+        max_runs_seen = 1
         for srv in servers:
             if not isinstance(srv, dict):
                 continue
             sid = str(srv.get("id") or "")
             if not sid:
                 continue
-            raw = srv.get("streak")
             try:
-                streaks[sid] = max(0, int(raw)) if raw is not None else 1
+                streak = max(0, int(srv.get("streak"))) if srv.get("streak") is not None else 1
             except (TypeError, ValueError):
-                streaks[sid] = 1
-        print(f"[History] Loaded streaks for {len(streaks)} previous servers.")
-        return streaks
+                streak = 1
+            try:
+                runs_seen = max(streak, int(srv.get("runs_seen"))) if srv.get("runs_seen") is not None else max(1, streak)
+            except (TypeError, ValueError):
+                runs_seen = max(1, streak)
+            max_runs_seen = max(max_runs_seen, runs_seen)
+            first_seen = str(srv.get("first_seen") or prev_updated_at or "")
+            last_seen = str(srv.get("last_seen") or prev_updated_at or "")
+            history[sid] = {
+                "streak": streak,
+                "runs_seen": runs_seen,
+                "first_seen": first_seen,
+                "last_seen": last_seen,
+            }
+        if prev_total_runs <= 0:
+            # Legacy manifest without total_runs: infer a safe lower bound.
+            prev_total_runs = max_runs_seen
+        print(f"[History] Loaded history for {len(history)} previous servers (runs={prev_total_runs}).")
+        return history, prev_total_runs
     except Exception as exc:
-        print(f"[History][WARN] Could not read previous streaks: {exc.__class__.__name__}")
-        return {}
+        print(f"[History][WARN] Could not read previous history: {exc.__class__.__name__}")
+        return {}, 0
 
 
 def upload_to_firestore(
@@ -2052,7 +2111,8 @@ def upload_to_firestore(
     single_bytes = len(single_json.encode("utf-8"))
 
     manifest: Dict[str, Any] = {
-        "schema_version": int(payload.get("schema_version", 1)),
+        "schema_version": int(payload.get("schema_version", 2)),
+        "total_runs": int(payload.get("total_runs", 1)),
         "updated_at": payload["updated_at"],
         "updated_at_epoch_ms": int(payload["updated_at_epoch_ms"]),
         "scanner": payload.get("scanner", "github-actions"),
@@ -2230,6 +2290,7 @@ def main() -> int:
                     srv.bufferbloat_ms = res.get("bufferbloat_ms")
                     srv.nat_type = res.get("nat_type") or "unknown"
                     srv.speed_mbps = res.get("speed_mbps")
+                    srv.services = res.get("services") or {}
                     passed.append(srv)
                 if done % 50 == 0 or done == len(candidates):
                     print(f"[UDP] Progress: {done}/{len(candidates)} checked, {len(passed)} passed")
@@ -2246,6 +2307,7 @@ def main() -> int:
         1 if s.unstable else 0,
         0 if s.nat_type == "full_cone" else (1 if s.nat_type == "unknown" else 2),
         s.udp_loss_percent if s.udp_loss_percent is not None else 100.0,
+        -s.uptime_percent,
         s.bufferbloat_ms if s.bufferbloat_ms is not None else 9999.0,
         -(s.speed_mbps if s.speed_mbps is not None else 0.0),
         s.udp_jitter_ms if s.udp_jitter_ms is not None else 99999.0,
@@ -2265,13 +2327,21 @@ def main() -> int:
     passed = unique_passed
     assign_clean_names(passed)
 
-    prev_streaks: Dict[str, int] = {}
+    prev_history: Dict[str, Dict[str, Any]] = {}
+    prev_total_runs = 0
     if args.upload_firestore:
-        prev_streaks = load_previous_streaks(
+        prev_history, prev_total_runs = load_previous_history(
             args.firebase_project, args.firestore_collection, args.firestore_doc
         )
+    total_runs = prev_total_runs + 1
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for s in passed:
-        s.streak = prev_streaks.get(s.stable_id, 0) + 1
+        prev = prev_history.get(s.stable_id) or {}
+        s.streak = int(prev.get("streak", 0)) + 1
+        s.runs_seen = int(prev.get("runs_seen", 0)) + 1
+        s.first_seen = str(prev.get("first_seen") or now_iso)
+        s.last_seen = now_iso
+        s.uptime_percent = round(min(100.0, (s.runs_seen / max(1, total_runs)) * 100.0), 1)
         s.history_score = round(min(1.0, s.streak / HISTORY_SCORE_FULL_STREAK), 3)
 
     source_counts: Dict[str, int] = {}
@@ -2301,8 +2371,13 @@ def main() -> int:
             "bufferbloat_ms": s.bufferbloat_ms,
             "nat_type": s.nat_type,
             "speed_mbps": s.speed_mbps,
+            "services": s.services,
             "streak": s.streak,
             "history_score": s.history_score,
+            "runs_seen": s.runs_seen,
+            "uptime_percent": s.uptime_percent,
+            "first_seen": s.first_seen,
+            "last_seen": s.last_seen,
             "udp": {
                 "passed": True,
                 "latency_ms": s.udp_latency_ms,
@@ -2319,7 +2394,8 @@ def main() -> int:
 
     now_utc = datetime.now(timezone.utc)
     payload: Dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "total_runs": total_runs,
         "updated_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "updated_at_epoch_ms": int(now_utc.timestamp() * 1000),
         "scanner": "github-actions",
