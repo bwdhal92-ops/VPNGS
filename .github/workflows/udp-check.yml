@@ -17,7 +17,7 @@ on:
       udp_workers:
         description: 'Parallel sing-box/xray probe workers'
         required: false
-        default: '16'
+        default: '32'
 
 permissions:
   contents: read
