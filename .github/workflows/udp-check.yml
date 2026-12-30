@@ -9,11 +9,11 @@ on:
       max_udp_candidates:
         description: 'Maximum servers to probe with deep UDP (STUN + burst + re-verify + exit/HTTP/NAT/speed checks)'
         required: false
-        default: '450'
+        default: '1500'
       max_passed:
         description: 'Stop early once this many servers pass UDP'
         required: false
-        default: '250'
+        default: '1000'
       udp_workers:
         description: 'Parallel sing-box/xray probe workers'
         required: false
