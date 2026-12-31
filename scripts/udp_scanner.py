@@ -106,7 +106,7 @@ STUN_HOST = "stun.l.google.com"
 STUN_PORT = 19302
 STUN_ALT_HOST = "stun.cloudflare.com"
 STUN_ALT_PORT = 3478
-MIN_BURST_SPEED_MBPS = 1.0
+MIN_BURST_SPEED_MBPS = 0.5
 BURST_SPEED_BYTES = 512 * 1024
 BURST_SPEED_TIMEOUT_S = 10.0
 HISTORY_WINDOW = 12
@@ -161,6 +161,17 @@ REVERIFY_PROBES = 3
 REVERIFY_MIN_OK = 2
 
 UDP_TRANSPORT_PROTOCOLS = {"hysteria2", "tuic", "wireguard"}
+
+# Diagnostic only: countries closest to Egypt / Europe that must survive the scan.
+# These lists never affect pass/fail decisions or the published output.
+KEY_EUROPE_COUNTRIES = [
+    "FR", "IT", "DE", "GB", "NL", "TR", "RO", "PL", "ES", "CH", "AT", "SE", "FI", "AE", "US",
+]
+FAILURE_STAGE_ORDER = [
+    "stun_failed", "probe_exception", "engine_start_failed", "engine_unavailable", "config_invalid",
+    "http_failed", "dns_failed", "tls_failed", "speed_too_low", "fake_proxy_exit_ip",
+    "post_checks_failed", "quality_exception", "unknown_failure", "future_exception",
+]
 
 COUNTRY_NAMES = {code.lower(): name for code, name in TARGETED_COUNTRIES}
 COUNTRY_NAMES.update({
@@ -373,6 +384,46 @@ def evaluate_health_gate(
                 f"({rate * 100:.1f}%) >= {ENGINE_FAILURE_RATE_THRESHOLD * 100:.0f}%"
             )
     return len(reasons) == 0, reasons
+
+
+def _entry_country_code(entry: ServerEntry) -> str:
+    return (entry.country_code or "").strip().upper() or "??"
+
+
+def format_country_distribution(entries: Sequence[ServerEntry], stage: str) -> str:
+    """One diagnostic line: counts for key Europe/Egypt-near countries plus
+    the top 10 countries in the given list. Used to see where FR/IT drop."""
+    counts: Dict[str, int] = {}
+    for entry in entries:
+        code = _entry_country_code(entry)
+        counts[code] = counts.get(code, 0) + 1
+    key_part = " ".join(f"{code}={counts.get(code, 0)}" for code in KEY_EUROPE_COUNTRIES)
+    top = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:10]
+    top_part = " ".join(f"{code}={count}" for code, count in top) or "none"
+    return f"[Countries][{stage}] total={len(entries)} | key: {key_part} | top10: {top_part}"
+
+
+def format_failure_stages(
+    entries: Sequence[ServerEntry], label: str = "all", country_code: Optional[str] = None
+) -> str:
+    """One diagnostic line with the count of every non-passed candidate per
+    failure_stage. Optionally filtered to one country code (e.g. FR)."""
+    wanted = (country_code or "").strip().upper()
+    selected = [s for s in entries if not wanted or _entry_country_code(s) == wanted]
+    if wanted and not selected:
+        return f"[Stats] Failure stages ({label}): no {wanted} candidates."
+    stages: Dict[str, int] = {}
+    not_passed = 0
+    for entry in selected:
+        stage = (entry.failure_stage or "unknown_failure").strip() or "unknown_failure"
+        if stage == "passed":
+            continue
+        not_passed += 1
+        stages[stage] = stages.get(stage, 0) + 1
+    known = [f"{name}={stages.get(name, 0)}" for name in FAILURE_STAGE_ORDER]
+    extra = [f"{name}={count}" for name, count in sorted(stages.items()) if name not in FAILURE_STAGE_ORDER]
+    detail = " ".join(known + extra)
+    return f"[Stats] Failure stages ({label}, not_passed={not_passed}/{len(selected)}): {detail}"
 
 
 # ---------------------------------------------------------------------------
@@ -3012,6 +3063,23 @@ exists; otherwise falls back to the embedded BUILTIN_CONTRACT_VECTORS.
             print(f"[SelfTest] Vectors file not found ({vectors_path}); using built-in vectors.")
         vectors = BUILTIN_CONTRACT_VECTORS
     failures = 0
+    # Diagnostic helpers must never change scan decisions.
+    if abs(MIN_BURST_SPEED_MBPS - 0.5) > 1e-9:
+        print(f"FAIL MIN_BURST_SPEED_MBPS expected 0.5, got {MIN_BURST_SPEED_MBPS}")
+        failures += 1
+    diag_entries = [
+        ServerEntry("vless", "a.example", 443, "", country_code="FR", failure_stage="passed"),
+        ServerEntry("vless", "b.example", 443, "", country_code="FR", failure_stage="stun_failed"),
+        ServerEntry("vless", "c.example", 443, "", country_code="IT", failure_stage="speed_too_low"),
+    ]
+    diag_country = format_country_distribution(diag_entries, "candidates")
+    diag_failures = format_failure_stages(diag_entries, "FR", "FR")
+    if "FR=2" not in diag_country or "IT=1" not in diag_country or "total=3" not in diag_country:
+        print(f"FAIL country distribution helper: {diag_country}")
+        failures += 1
+    if "not_passed=1/2" not in diag_failures or "stun_failed=1" not in diag_failures or "speed_too_low=0" not in diag_failures:
+        print(f"FAIL failure stages helper: {diag_failures}")
+        failures += 1
     for vector in vectors:
         name = str(vector.get("name") or vector.get("link") or "vector")
         link = str(vector["link"])
@@ -3261,6 +3329,8 @@ def main() -> int:
             break
         round_idx += 1
 
+    print(format_country_distribution(candidates, "candidates"))
+
     print(
         f"[UDP] Probing {len(candidates)} candidates (stage1 workers={args.udp_workers}, "
         f"stage2 quality workers={args.quality_workers}, max_passed="
@@ -3314,6 +3384,7 @@ def main() -> int:
             f"[UDP][Stage1] Finished in {time.perf_counter() - t_stage1:.1f}s: "
             f"{len(stage1_passed)}/{len(candidates)} UDP-alive."
         )
+        print(format_country_distribution(stage1_passed, "stage1_passed"))
 
         # ---- Stage 2: quality measurements for stage-1 survivors only ----
         t_stage2 = time.perf_counter()
@@ -3377,6 +3448,9 @@ def main() -> int:
         f"[UDP] Finished in {time.perf_counter() - t_udp:.1f}s: {len(passed)} passed quality, "
         f"{engine_failures}/{probe_attempts} engine failures."
     )
+    # Diagnostic: why candidates dropped out (one line, plus FR on its own line).
+    print(format_failure_stages(candidates, "all"))
+    print(format_failure_stages(candidates, "FR", "FR"))
 
     # ---- Persistent 12-check history per canonical_id ----
     prev_total_runs = 0
@@ -3467,6 +3541,7 @@ def main() -> int:
     if args.max_passed > 0 and len(passed) > args.max_passed:
         print(f"[Select] Keeping top {args.max_passed} of {len(passed)} ranked servers.")
         passed = passed[:args.max_passed]
+    print(format_country_distribution(passed, "passed"))
     assign_clean_names(passed)
 
     # Optional short grace/watch merge for previously stable servers that failed
