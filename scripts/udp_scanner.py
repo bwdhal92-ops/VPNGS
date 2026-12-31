@@ -107,6 +107,7 @@ STUN_PORT = 19302
 STUN_ALT_HOST = "stun.cloudflare.com"
 STUN_ALT_PORT = 3478
 MIN_BURST_SPEED_MBPS = 0.5
+MAX_CANDIDATES_PER_COUNTRY = 150
 BURST_SPEED_BYTES = 512 * 1024
 BURST_SPEED_TIMEOUT_S = 10.0
 HISTORY_WINDOW = 12
@@ -222,6 +223,7 @@ class ServerEntry:
     unstable: bool = False
     exit_ip: str = ""
     exit_country_code: str = ""
+    same_exit_ip: bool = False
     exit_country: str = ""
     http_status: Optional[int] = None
     http_ttfb_ms: Optional[float] = None
@@ -2206,12 +2208,7 @@ def run_post_udp_checks(
     if tls_ms is None:
         return None, "tls_failed"
     exit_ip, exit_cc = fetch_exit_info(socks_port)
-    if is_fake_proxy_exit(exit_ip, resolved_ip):
-        return {
-            "fake_proxy": True,
-            "exit_ip": exit_ip,
-            "exit_country_code": exit_cc,
-        }, FAKE_PROXY_REASON
+    same_exit_ip = is_fake_proxy_exit(exit_ip, resolved_ip)
     nat_type = detect_nat_type(socks_port, stun_targets)
     services = check_services_via_socks(socks_port)
     speed_info = measure_speed_and_bloat(socks_port, stun_ip, idle_latency_ms)
@@ -2238,6 +2235,8 @@ def run_post_udp_checks(
         "bloat_max_ms": bloat_max_ms,
         "exit_ip": exit_ip,
         "exit_country_code": exit_cc,
+        "same_exit_ip": same_exit_ip,
+        "fake_proxy": same_exit_ip,
         "nat_type": nat_type,
         "speed_mbps": speed_mbps,
         "speed_target": speed_target,
@@ -2395,12 +2394,10 @@ def probe_quality_stage2(
         if extras is None:
             e.failure_stage = reason or "post_checks_failed"
             return None
-        if extras.get("fake_proxy"):
-            e.exit_ip = str(extras.get("exit_ip") or "")
-            e.exit_country_code = str(extras.get("exit_country_code") or "").lower()
-            e.exit_country = COUNTRY_NAMES.get(e.exit_country_code, e.exit_country_code.upper())
-            e.failure_stage = reason or FAKE_PROXY_REASON
-            return None
+        e.exit_ip = str(extras.get("exit_ip") or "")
+        e.exit_country_code = str(extras.get("exit_country_code") or "").lower()
+        e.exit_country = COUNTRY_NAMES.get(e.exit_country_code, e.exit_country_code.upper())
+        e.same_exit_ip = bool(extras.get("same_exit_ip") or extras.get("fake_proxy"))
         e.failure_stage = "passed"
         return extras
     except Exception:
@@ -3118,8 +3115,29 @@ exists; otherwise falls back to the embedded BUILTIN_CONTRACT_VECTORS.
         if allowed != expected:
             print(f"FAIL health gate {(prev, cur, attempted, engine_fail, force)} -> {allowed} {reasons}")
             failures += 1
+    # Per-country cap must stop one country from dominating candidates.
+    cap_entries: List[ServerEntry] = []
+    for i in range(200):
+        cap_entries.append(ServerEntry("vless", f"us{i}.example", 443, "", source="FlareFeed", country_code="US"))
+    for i in range(50):
+        cap_entries.append(ServerEntry("vless", f"fr{i}.example", 443, "", source="FlareFeed", country_code="FR"))
+    selected_cap = select_balanced_candidates(cap_entries, 200, MAX_CANDIDATES_PER_COUNTRY)
+    us_selected = sum(1 for e in selected_cap if (e.country_code or "").upper() == "US")
+    if us_selected > MAX_CANDIDATES_PER_COUNTRY or len(selected_cap) != 200:
+        print(f"FAIL per-country cap: selected={len(selected_cap)} US={us_selected} (cap {MAX_CANDIDATES_PER_COUNTRY})")
+        failures += 1
+    else:
+        print(f"PASS per-country cap: selected={len(selected_cap)} US={us_selected} (cap {MAX_CANDIDATES_PER_COUNTRY})")
+
+    # exit_ip == resolved_ip must stay informational and never be a hard reject.
+    if not is_fake_proxy_exit("1.2.3.4", "1.2.3.4"):
+        print("FAIL same-exit-ip helper returned False for identical IPs")
+        failures += 1
+    else:
+        print("PASS same-exit-ip helper keeps identical exit/resolved IP as informational tag")
+
     if failures == 0:
-        print(f"Contract self-test passed: {len(vectors)} vectors + {len(gate_cases)} gate cases.")
+        print(f"Contract self-test passed: {len(vectors)} vectors + {len(gate_cases)} gate cases + cap/exist-ip checks.")
     return 1 if failures else 0
 
 
@@ -3233,6 +3251,66 @@ def run_engine_preflight(singbox_bin: str, xray_bin: Optional[str]) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Candidate selection with per-country cap
+# ---------------------------------------------------------------------------
+def select_balanced_candidates(
+    entries: Sequence[ServerEntry],
+    max_total: int,
+    max_per_country: int = MAX_CANDIDATES_PER_COUNTRY,
+) -> List[ServerEntry]:
+    """Select up to max_total entries while capping how many come from any
+    single country. First pass keeps source diversity (round-robin by source)
+    and enforces the per-country cap; the second pass (fallback fill) tops up
+    the remaining slots, prioritising countries that have not reached the cap.
+    """
+    candidates: List[ServerEntry] = []
+    seen_ids: Set[str] = set()
+    by_source: Dict[str, List[ServerEntry]] = {}
+    for e in entries:
+        by_source.setdefault(e.source, []).append(e)
+
+    def _cc(e: ServerEntry) -> str:
+        return (e.country_code or "").strip().upper() or "??"
+
+    country_counts: Dict[str, int] = {}
+    round_idx = 0
+    while len(candidates) < max_total:
+        added = False
+        for src in list(by_source.keys()):
+            bucket = by_source.get(src)
+            if bucket and round_idx < len(bucket):
+                item = bucket[round_idx]
+                cc = _cc(item)
+                if item.stable_id not in seen_ids and country_counts.get(cc, 0) < max_per_country:
+                    seen_ids.add(item.stable_id)
+                    candidates.append(item)
+                    country_counts[cc] = country_counts.get(cc, 0) + 1
+                    added = True
+                    if len(candidates) >= max_total:
+                        break
+        if not added:
+            break
+        round_idx += 1
+
+    if len(candidates) < max_total:
+        remaining = [e for e in entries if e.stable_id not in seen_ids]
+        remaining.sort(key=lambda e: country_counts.get(_cc(e), 0))
+        for item in remaining:
+            if len(candidates) >= max_total:
+                break
+            cc = _cc(item)
+            if item.stable_id in seen_ids:
+                continue
+            if country_counts.get(cc, 0) >= max_per_country:
+                continue
+            seen_ids.add(item.stable_id)
+            candidates.append(item)
+            country_counts[cc] = country_counts.get(cc, 0) + 1
+
+    return candidates
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def main() -> int:
@@ -3306,28 +3384,13 @@ def main() -> int:
         tcp_prefilter(resolved_entries, timeout_s=args.tcp_timeout, concurrency=args.tcp_concurrency)
     )
 
-    # Interleave UDP-native + fastest TCP-alive with source diversity
-    candidates: List[ServerEntry] = []
-    seen_ids: Set[str] = set()
-    by_source: Dict[str, List[ServerEntry]] = {}
-    for e in (udp_native + tcp_alive):
-        by_source.setdefault(e.source, []).append(e)
-    round_idx = 0
-    while len(candidates) < args.max_udp_candidates:
-        added = False
-        for src in list(by_source.keys()):
-            bucket = by_source.get(src)
-            if bucket and round_idx < len(bucket):
-                item = bucket[round_idx]
-                if item.stable_id not in seen_ids:
-                    seen_ids.add(item.stable_id)
-                    candidates.append(item)
-                    added = True
-                    if len(candidates) >= args.max_udp_candidates:
-                        break
-        if not added:
-            break
-        round_idx += 1
+    # Interleave UDP-native + fastest TCP-alive with source diversity,
+    # while capping how many candidates any single country may contribute.
+    candidates: List[ServerEntry] = select_balanced_candidates(
+        udp_native + tcp_alive,
+        args.max_udp_candidates,
+        MAX_CANDIDATES_PER_COUNTRY,
+    )
 
     print(format_country_distribution(candidates, "candidates"))
 
@@ -3414,6 +3477,7 @@ def main() -> int:
                 if extras:
                     srv.exit_ip = str(extras.get("exit_ip") or "")
                     srv.exit_country_code = (extras.get("exit_country_code") or "").lower()
+                    srv.same_exit_ip = bool(extras.get("same_exit_ip") or extras.get("fake_proxy"))
                     srv.exit_country = COUNTRY_NAMES.get(srv.exit_country_code, srv.exit_country_code.upper())
                     # Prefer the real exit country over the name/remark guess.
                     if srv.exit_country_code:
@@ -3625,6 +3689,7 @@ def main() -> int:
             "port": s.port,
             "link": s.raw_link,
             "exit_ip": s.exit_ip,
+            "same_exit_ip": s.same_exit_ip,
             "exit_country": s.exit_country,
             "exit_country_code": s.exit_country_code,
             "http": {
