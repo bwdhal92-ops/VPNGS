@@ -2923,11 +2923,94 @@ DEFAULT_CONTRACT_VECTORS = os.path.join(
     "canonical_id_vectors.json",
 )
 
+# Canonical ID test vectors embedded in the script so --self-test never depends
+# on the optional contract/canonical_id_vectors.json file being present in the
+# repository. Keep this list in sync with that file when vectors change.
+BUILTIN_CONTRACT_VECTORS = [
+    {
+        "name": "vless-basic",
+        "link": "vless://11111111-1111-1111-1111-111111111111@alpha.vpngs.net:443?security=reality&sni=www.vpngs.net&type=tcp&flow=xtls-rprx-vision#US-Node-1",
+        "canonical_id": "824e9ba7d4ffb4bd70440bd3",
+        "config_hash": "824e9ba7d4ffb4bd70440bd3d71b26e939b97851ec575949fc3b066b608c63e5",
+    },
+    {
+        "name": "vless-uppercase-key",
+        "link": "vless://22222222-2222-2222-2222-222222222222@beta.vpngs.net:8443?SNI=www.vpngs.net&security=tls&type=ws&path=%2Fws#DE-Node-2",
+        "canonical_id": "6529fdae7a86313a46f071c5",
+        "config_hash": "6529fdae7a86313a46f071c5e1c981ea144bf66b34f2cafc949af8b81166c78a",
+    },
+    {
+        "name": "trojan-basic",
+        "link": "trojan://s3cr3t@alpha.vpngs.net:443?sni=www.vpngs.net&type=ws&path=%2Fws#NL-Node",
+        "canonical_id": "65e330f14100796ab8b0576c",
+        "config_hash": "65e330f14100796ab8b0576ce4d0861f878f080b9d2eab44a582a9c8ed3fdef7",
+    },
+    {
+        "name": "hysteria2-basic",
+        "link": "hysteria2://hy2pass@hy.vpngs.net:443?sni=hy.vpngs.net&insecure=1#HY2-Node",
+        "canonical_id": "436e2aedf857e0d8d3a378c8",
+        "config_hash": "436e2aedf857e0d8d3a378c80b9ec671aef1df2ab7570c848bc8c0e190a8c8c7",
+    },
+    {
+        "name": "hysteria2-userpass",
+        "link": "hysteria2://user:pass@hy.vpngs.net:8443?sni=hy.vpngs.net#HY2-UserPass",
+        "canonical_id": "ea55ea8486905bdf4fca6381",
+        "config_hash": "ea55ea8486905bdf4fca6381f3f4c7b01be432e5069afcd15b41d5e786401cbe",
+    },
+    {
+        "name": "tuic-basic",
+        "link": "tuic://33333333-3333-3333-3333-333333333333:tuicpass@tuic.vpngs.net:443?congestion_control=bbr&alpn=h3#TUIC-Node",
+        "canonical_id": "28728759a868b44191362c45",
+        "config_hash": "28728759a868b44191362c45a8e935661a18141d2e60d9b64ab93d272f3d4ffa",
+    },
+    {
+        "name": "tuic-no-pass",
+        "link": "tuic://44444444-4444-4444-4444-444444444444@tuic.vpngs.net:8443?congestion_control=bbr#TUIC-NoPass",
+        "canonical_id": "04252ce8fade7abaa6a1d613",
+        "config_hash": "04252ce8fade7abaa6a1d6139c3a1c221b38fc8fe4548118823a3732593ec5f9",
+    },
+    {
+        "name": "vmess-scy",
+        "link": "vmess://eyJ2IjoiMiIsInBzIjoiVk1lc3MgTm9kZSIsImFkZCI6InZtLnZwbmdzLm5ldCIsInBvcnQiOiI0NDMiLCJpZCI6IjU1NTU1NTU1LTU1NTUtNTU1NS01NTU1LTU1NTU1NTU1NTU1NSIsImFpZCI6IjAiLCJzY3kiOiJhdXRvIiwibmV0Ijoid3MiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJjZG4udnBuZ3MubmV0IiwicGF0aCI6Ii92bSIsInRscyI6InRscyIsInNuaSI6ImNkbi52cG5ncy5uZXQiLCJmcCI6ImNocm9tZSIsImFscG4iOiJoMixodHRwLzEuMSJ9",
+        "canonical_id": "08f341ef6aac557e15aca77c",
+        "config_hash": "08f341ef6aac557e15aca77cb7cfa650f00cf2eeab86e9cf0b310e9eeb6ce983",
+    },
+    {
+        "name": "vmess-security-field",
+        "link": "vmess://eyJ2IjoiMiIsInBzIjoiVk1lc3MgQWx0IiwiYWRkIjoidm0yLnZwbmdzLm5ldCIsInBvcnQiOiI4NDQzIiwiaWQiOiI2NjY2NjY2Ni02NjY2LTY2NjYtNjY2Ni02NjY2NjY2NjY2NjYiLCJhaWQiOiIxIiwic2VjdXJpdHkiOiJhZXMtMTI4LWdjbSIsIm5ldCI6InRjcCIsInR5cGUiOiJodHRwIiwiaG9zdCI6ImNkbi52cG5ncy5uZXQiLCJwYXRoIjoiL2FsdCIsInRscyI6InRscyIsInNuaSI6ImNkbi52cG5ncy5uZXQiLCJmcCI6ImZpcmVmb3giLCJhbHBuIjoiaDIifQ==",
+        "canonical_id": "d34f6a54ec418666861d6fa7",
+        "config_hash": "d34f6a54ec418666861d6fa7cbfb1f49d3ed3e558c8dc88f8ba343891c40c6b5",
+    },
+    {
+        "name": "shadowsocks-basic",
+        "link": "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@ss.vpngs.net:8388#SS-Node",
+        "canonical_id": "67977985bf752a9ae2638412",
+        "config_hash": "67977985bf752a9ae263841235b1de75d9009aaceda3f52e2a460858ab2af96a",
+    },
+    {
+        "name": "socks5-basic",
+        "link": "socks5://sockuser:sockpass@socks.vpngs.net:1080#SOCKS-Node",
+        "canonical_id": "166f4d123d5a31c57b874213",
+        "config_hash": "166f4d123d5a31c57b8742135acee88ae6b3b5358b8f1183e2b23cc6a60904c4",
+    },
+]
 
-def run_contract_self_test(vectors_path: str = DEFAULT_CONTRACT_VECTORS) -> int:
-    """Python half of the cross-language canonical ID contract test."""
-    with open(vectors_path, "r", encoding="utf-8") as f:
-        vectors = json.load(f)
+
+def run_contract_self_test(vectors_path: Optional[str] = None) -> int:
+    """Python half of the cross-language canonical ID contract test.
+
+    Uses the external vectors file only when it was passed explicitly and
+exists; otherwise falls back to the embedded BUILTIN_CONTRACT_VECTORS.
+    """
+    vectors = None
+    if vectors_path and os.path.isfile(vectors_path):
+        with open(vectors_path, "r", encoding="utf-8") as f:
+            vectors = json.load(f)
+        print(f"[SelfTest] Using external vectors: {vectors_path}")
+    else:
+        if vectors_path:
+            print(f"[SelfTest] Vectors file not found ({vectors_path}); using built-in vectors.")
+        vectors = BUILTIN_CONTRACT_VECTORS
     failures = 0
     for vector in vectors:
         name = str(vector.get("name") or vector.get("link") or "vector")
@@ -3104,7 +3187,8 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--preflight", action="store_true",
                         help="Validate representative engine configs, then exit")
-    parser.add_argument("--contract-vectors", default=DEFAULT_CONTRACT_VECTORS)
+    parser.add_argument("--contract-vectors", default=None,
+                        help="Optional external canonical ID vectors JSON; built-in vectors are used when omitted")
     parser.add_argument("--firebase-project", default=os.environ.get("FIREBASE_PROJECT_ID", DEFAULT_FIREBASE_PROJECT_ID))
     parser.add_argument("--firestore-collection", default="vpngs")
     parser.add_argument("--firestore-doc", default="udp_servers")
