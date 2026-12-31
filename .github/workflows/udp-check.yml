@@ -9,7 +9,7 @@ on:
       max_udp_candidates:
         description: 'Maximum candidate links for stage-1/2 probing (all DNS A records tried per domain; IP:Port duplicates kept until after probing)'
         required: false
-        default: '600'
+        default: '1500'
       max_passed:
         description: 'Optional final list cap applied AFTER ranking (0 = no early stop, scan all candidates)'
         required: false
@@ -17,7 +17,7 @@ on:
       udp_workers:
         description: 'Stage-1 UDP probe workers (sing-box/xray STUN + burst)'
         required: false
-        default: '16'
+        default: '32'
       quality_workers:
         description: 'Stage-2 quality measurement workers (HTTP/TLS/DNS/exit/NAT/speed); 6-8 recommended'
         required: false
