@@ -7,17 +7,25 @@ on:
   workflow_dispatch:
     inputs:
       max_udp_candidates:
-        description: 'Maximum servers to probe with deep UDP (STUN + burst + re-verify + exit/HTTP/NAT/speed checks)'
+        description: 'Maximum candidate links for stage-1/2 probing (all DNS A records tried per domain; IP:Port duplicates kept until after probing)'
         required: false
-        default: '1500'
+        default: '600'
       max_passed:
-        description: 'Stop early once this many servers pass UDP'
+        description: 'Optional final list cap applied AFTER ranking (0 = no early stop, scan all candidates)'
         required: false
-        default: '1000'
+        default: '0'
       udp_workers:
-        description: 'Parallel sing-box/xray probe workers'
+        description: 'Stage-1 UDP probe workers (sing-box/xray STUN + burst)'
         required: false
-        default: '32'
+        default: '16'
+      quality_workers:
+        description: 'Stage-2 quality measurement workers (HTTP/TLS/DNS/exit/NAT/speed); 6-8 recommended'
+        required: false
+        default: '6'
+      force_publish:
+        description: 'Bypass publish health gate (use only after verifying an abnormal drop or engine failure is real)'
+        required: false
+        default: 'false'
 
 permissions:
   contents: read
@@ -32,8 +40,9 @@ jobs:
     timeout-minutes: 60
 
     env:
-      SINGBOX_VERSION: '1.12.12'
-      XRAY_VERSION: '25.5.16'
+      # Must match the engines bundled with the VPNGS app (FlareVpn/bin).
+      SINGBOX_VERSION: '1.14.4'
+      XRAY_VERSION: '26.10.21'
       FIREBASE_PROJECT_ID: 'invertible-pipe-452821-h7'
       FIRESTORE_COLLECTION: 'vpngs'
       FIRESTORE_DOC: 'udp_servers'
@@ -51,6 +60,10 @@ jobs:
 
       - name: Install Python dependencies
         run: python -m pip install --upgrade pip && pip install -r scripts/requirements.txt
+
+      - name: Verify Python canonical ID contract
+        shell: bash
+        run: python scripts/udp_scanner.py --self-test
 
       - name: Cache proxy engines (sing-box + Xray)
         id: cache-engines
@@ -90,22 +103,37 @@ jobs:
           .engines/sing-box version
           .engines/xray version | head -n 1
 
-      - name: Run TCP pre-filter + real UDP scan and upload to Cloud Firestore
+      - name: Validate representative engine configs (preflight)
+        shell: bash
+        run: |
+          python scripts/udp_scanner.py \
+            --preflight \
+            --singbox .engines/sing-box \
+            --xray .engines/xray
+
+      - name: Run TCP pre-filter + 2-stage UDP scan and upload to Cloud Firestore
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           FIREBASE_PROJECT_ID: ${{ env.FIREBASE_PROJECT_ID }}
+          FORCE_PUBLISH: ${{ github.event.inputs.force_publish || 'false' }}
         run: |
+          FORCE_ARGS=()
+          if [ "${FORCE_PUBLISH}" = "true" ] || [ "${FORCE_PUBLISH}" = "1" ]; then
+            FORCE_ARGS+=(--force-publish)
+          fi
           python scripts/udp_scanner.py \
             --singbox .engines/sing-box \
             --xray .engines/xray \
             --output servers-udp.json \
-            --max-udp-candidates "${{ github.event.inputs.max_udp_candidates || '450' }}" \
-            --max-passed "${{ github.event.inputs.max_passed || '250' }}" \
+            --max-udp-candidates "${{ github.event.inputs.max_udp_candidates || '600' }}" \
+            --max-passed "${{ github.event.inputs.max_passed || '0' }}" \
             --udp-workers "${{ github.event.inputs.udp_workers || '16' }}" \
+            --quality-workers "${{ github.event.inputs.quality_workers || '6' }}" \
             --firebase-project "${{ env.FIREBASE_PROJECT_ID }}" \
             --firestore-collection "${{ env.FIRESTORE_COLLECTION }}" \
             --firestore-doc "${{ env.FIRESTORE_DOC }}" \
-            --upload-firestore
+            --upload-firestore \
+            "${FORCE_ARGS[@]}"
 
       - name: Print scan summary
         if: always() && hashFiles('servers-udp.json') != ''
