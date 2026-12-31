@@ -9,8 +9,9 @@ runs a fast async TCP pre-filter, then verifies real UDP relay support
 
 Outputs `servers-udp.json` containing ONLY UDP-verified servers and uploads
 directly to Cloud Firestore (`vpngs/udp_servers`, automatically chunked into
-`vpngs/udp_servers_chunk_N` if the payload exceeds 850 KB) via REST API using
-the `FIREBASE_SERVICE_ACCOUNT` secret. Never writes secrets to disk or logs.
+generation-scoped `vpngs/udp_servers_g_<generation>_chunk_N` documents if the
+payload exceeds 850 KB) via REST API using the `FIREBASE_SERVICE_ACCOUNT`
+secret. Never writes secrets to disk or logs.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import concurrent.futures
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import random
 import re
@@ -107,7 +109,47 @@ STUN_ALT_PORT = 3478
 MIN_BURST_SPEED_MBPS = 1.0
 BURST_SPEED_BYTES = 512 * 1024
 BURST_SPEED_TIMEOUT_S = 10.0
-HISTORY_SCORE_FULL_STREAK = 12
+HISTORY_WINDOW = 12
+HISTORY_SCORE_FULL_STREAK = HISTORY_WINDOW
+HISTORY_MAX_ENTRIES = 2000
+HISTORY_MAX_DOC_BYTES = 800 * 1024
+HISTORY_DOC_SUFFIX = "_history"
+WATCH_GRACE_HOURS = 3.0
+WATCH_MAX_SERVERS = 15
+WATCH_MAX_RATIO = 0.05
+# Independent connectivity/TLS/speed targets (Cloudflare is not a single point of failure).
+HTTP_CONNECTIVITY_TARGETS = [
+    ("connectivitycheck.gstatic.com", "/generate_204", "https"),
+    ("cp.cloudflare.com", "/generate_204", "https"),
+    ("www.msftconnecttest.com", "/connecttest.txt", "https"),
+]
+TLS_CHECK_HOSTS = [
+    "www.google.com",
+    "www.cloudflare.com",
+    "www.microsoft.com",
+]
+SPEED_TARGETS = [
+    {"host": "speed.cloudflare.com", "port": 443, "path": f"/__down?bytes={BURST_SPEED_BYTES}", "tls": True},
+    {"host": "proof.ovh.net", "port": 443, "path": "/files/1Mb.dat", "tls": True},
+]
+EXIT_INFO_PROVIDERS = [
+    ("cloudflare_trace", "www.cloudflare.com", "/cdn-cgi/trace", "https", 5.0),
+    ("ip-api", "ip-api.com", "/json/?fields=status,countryCode,country,query", "http", 4.0),
+    ("ipwho.is", "ipwho.is", "/json/", "https", 4.0),
+    ("ipinfo.io", "ipinfo.io", "/json", "https", 4.0),
+]
+FAKE_PROXY_REASON = "fake_proxy_exit_ip"
+INFRA_FAILURE_STAGES = {"engine_start_failed", "engine_unavailable", "config_invalid"}
+WATCH_TRANSIENT_FAILURES = {"http_failed", "dns_failed", "tls_failed", "speed_too_low", "post_checks_failed"}
+CONTRACT_VERSION = "1"
+CANONICAL_ID_HEX_LENGTH = 24
+HEALTH_GATE_MIN_PREVIOUS_LIST = 20
+HEALTH_GATE_MIN_RETAINED_RATIO = 0.30
+HEALTH_GATE_SAFE_FLOOR_MIN_PREVIOUS = 50
+HEALTH_GATE_SAFE_FLOOR_PASSED = 10
+ENGINE_FAILURE_MIN_ATTEMPTS = 10
+ENGINE_FAILURE_RATE_THRESHOLD = 0.20
+KEEP_GENERATIONS = 2
 STUN_SAMPLE_COUNT = 6
 STUN_MIN_SAMPLES = 4
 UDP_BURST_COUNT = 20
@@ -154,6 +196,8 @@ class ServerEntry:
     country_code: str = ""
     params: Dict[str, str] = field(default_factory=dict)
     resolved_ip: str = ""
+    resolved_ips: List[str] = field(default_factory=list)
+    connect_ip: str = ""
     tcp_latency_ms: Optional[float] = None
     udp_passed: bool = False
     udp_latency_ms: Optional[float] = None
@@ -181,7 +225,9 @@ class ServerEntry:
     uptime_percent: float = 100.0
     first_seen: str = ""
     last_seen: str = ""
+    last_success: str = ""
     services: Dict[str, Any] = field(default_factory=dict)
+    failure_stage: str = ""
 
     @property
     def is_cloudflare(self) -> bool:
@@ -191,9 +237,22 @@ class ServerEntry:
         return c == "cloudflare" or "cloudflare" in r or "cloudflare" in h
 
     @property
+    def canonical_config(self) -> str:
+        return canonical_config_string(self.protocol, self.host, self.port, self.params)
+
+    @property
+    def config_hash(self) -> str:
+        return hashlib.sha256(self.canonical_config.encode("utf-8")).hexdigest()
+
+    @property
     def stable_id(self) -> str:
-        digest = hashlib.sha256(self.raw_link.encode("utf-8", errors="ignore")).hexdigest()[:16]
-        return digest
+        return self.config_hash[:CANONICAL_ID_HEX_LENGTH]
+
+    @property
+    def legacy_id(self) -> str:
+        # Old scanner IDs were derived from the raw link (including the remark).
+        # Kept only as a read-side fallback so existing history survives the migration.
+        return hashlib.sha256(self.raw_link.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
     @property
     def requires_xray(self) -> bool:
@@ -201,6 +260,119 @@ class ServerEntry:
             return True
         t = (self.params.get("type") or self.params.get("net") or "").lower()
         return t == "xhttp"
+
+
+def canonical_protocol(protocol: str) -> str:
+    p = (protocol or "").strip().lower()
+    return {
+        "ss": "shadowsocks",
+        "ssr": "shadowsocksr",
+        "hy2": "hysteria2",
+        "wg": "wireguard",
+        "socks": "socks5",
+    }.get(p, p)
+
+
+def canonical_config_string(protocol: str, host: str, port: int, params: Dict[str, str]) -> str:
+    """Shared canonical form with SubscriptionService.cs.
+
+    Fragments/remarks, feed source and display country are intentionally excluded.
+    Every protocol-specific semantic field is normalized to one canonical name and
+    value so Python and C# produce the exact same ID/config hash for the same node.
+    """
+    proto = canonical_protocol(protocol)
+    raw: Dict[str, str] = {}
+    for key, value in (params or {}).items():
+        k = str(key).strip().lower()
+        if not k:
+            continue
+        raw[k] = "" if value is None else str(value)
+
+    p = dict(raw)
+    if proto == "vless":
+        uuid = p.get("uuid", "")
+        if ":" in uuid:
+            user, password = uuid.split(":", 1)
+            p["uuid"] = user
+            p.setdefault("password", password)
+    elif proto == "trojan":
+        password = p.get("password", "")
+        if ":" in password:
+            password = password.split(":", 1)[1]
+        p["password"] = password
+    elif proto == "hysteria2":
+        userinfo = p.pop("userinfo", "")
+        if userinfo:
+            password = userinfo.split(":", 1)[1] if ":" in userinfo else userinfo
+            p.setdefault("password", password)
+        if "password" not in p:
+            p["password"] = ""
+    elif proto == "tuic":
+        userinfo = p.pop("userinfo", "")
+        if userinfo:
+            if ":" in userinfo:
+                user, password = userinfo.split(":", 1)
+                p.setdefault("uuid", user)
+                p.setdefault("password", password)
+            else:
+                p.setdefault("uuid", userinfo)
+                p.setdefault("password", "")
+        p.setdefault("uuid", "")
+        p.setdefault("password", "")
+    elif proto == "vmess":
+        security = p.get("security", "") or p.get("scy", "") or "auto"
+        p.pop("scy", None)
+        p["uuid"] = p.get("uuid", "")
+        p["aid"] = p.get("aid", "") or "0"
+        p["security"] = security
+        p["net"] = p.get("net", "") or "tcp"
+        for key in ("type", "host", "path", "tls", "sni", "fp", "alpn"):
+            p[key] = p.get(key, "")
+    elif proto == "shadowsocks":
+        p.setdefault("method", "")
+        p.setdefault("password", "")
+        if not p.get("plugin"):
+            p.pop("plugin", None)
+    elif proto == "socks5":
+        for key in ("username", "password"):
+            if not p.get(key):
+                p.pop(key, None)
+
+    param_text = "\n".join(f"{key}={p[key]}" for key in sorted(p.keys()))
+    return f"{proto}\n{host.strip().rstrip('.').lower()}\n{int(port)}\n{param_text}"
+
+
+def evaluate_health_gate(
+    previous_count: int,
+    current_count: int,
+    attempted: int,
+    engine_failures: int,
+    force_publish: bool = False,
+) -> Tuple[bool, List[str]]:
+    """Return (allowed, reasons). Blocks publishing only on clearly abnormal runs."""
+    if force_publish:
+        return True, []
+    reasons: List[str] = []
+    if previous_count >= HEALTH_GATE_MIN_PREVIOUS_LIST:
+        minimum = max(1, math.ceil(previous_count * HEALTH_GATE_MIN_RETAINED_RATIO))
+        if current_count < minimum:
+            reasons.append(
+                f"passed count {current_count} is below 30% of previous published list "
+                f"({previous_count}; minimum {minimum})"
+            )
+    if previous_count >= HEALTH_GATE_SAFE_FLOOR_MIN_PREVIOUS and current_count < HEALTH_GATE_SAFE_FLOOR_PASSED:
+        reasons.append(
+            f"passed count {current_count} is below the safe floor of "
+            f"{HEALTH_GATE_SAFE_FLOOR_PASSED} with a large previous list ({previous_count})"
+        )
+    if attempted >= ENGINE_FAILURE_MIN_ATTEMPTS:
+        rate = engine_failures / max(1, attempted)
+        if rate >= ENGINE_FAILURE_RATE_THRESHOLD:
+            reasons.append(
+                f"probe engine startup failures {engine_failures}/{attempted} "
+                f"({rate * 100:.1f}%) >= {ENGINE_FAILURE_RATE_THRESHOLD * 100:.0f}%"
+            )
+    return len(reasons) == 0, reasons
 
 
 # ---------------------------------------------------------------------------
@@ -759,14 +931,19 @@ def parse_all_entries(feed_text: str) -> List[ServerEntry]:
 # ---------------------------------------------------------------------------
 # DNS resolution + IP:Port deduplication
 # ---------------------------------------------------------------------------
-async def resolve_and_dedupe(entries: List[ServerEntry], dns_concurrency: int = 120) -> List[ServerEntry]:
-    dns_cache: Dict[str, Optional[str]] = {}
+async def resolve_all_addresses(entries: List[ServerEntry], dns_concurrency: int = 120) -> List[ServerEntry]:
+    """Resolve every public IPv4 A record for each domain.
+    IP:Port duplicates are intentionally NOT removed here anymore; the same
+    endpoint can carry several configs/protocols (one broken, one working), so
+    duplicate removal happens AFTER probes/ranking."""
+    dns_cache: Dict[str, List[str]] = {}
     unique_domains: List[str] = []
     seen_domains: Set[str] = set()
 
     for e in entries:
         try:
             ipaddress.ip_address(e.host)
+            e.resolved_ips = [e.host]
             e.resolved_ip = e.host
         except ValueError:
             h_low = e.host.lower()
@@ -784,42 +961,43 @@ async def resolve_and_dedupe(entries: List[ServerEntry], dns_concurrency: int = 
                     loop.getaddrinfo(domain, None, family=socket.AF_INET, type=socket.SOCK_STREAM),
                     timeout=3.0,
                 )
-                if infos:
-                    ip = infos[0][4][0]
-                    dns_cache[domain] = ip if is_public_ip(ip) else None
-                else:
-                    dns_cache[domain] = None
+                ips: List[str] = []
+                for info in infos or []:
+                    ip = info[4][0]
+                    if is_public_ip(ip) and ip not in ips:
+                        ips.append(ip)
+                dns_cache[domain] = ips
             except Exception:
-                dns_cache[domain] = None
+                dns_cache[domain] = []
 
     if unique_domains:
-        print(f"[DNS] Resolving {len(unique_domains)} unique domains...")
+        print(f"[DNS] Resolving all A records for {len(unique_domains)} unique domains...")
         await asyncio.gather(*(_resolve_one(d) for d in unique_domains))
 
-    deduped: List[ServerEntry] = []
-    seen_ip_port: Set[str] = set()
+    resolved: List[ServerEntry] = []
     dropped_invalid_dns = 0
-    dropped_dupes = 0
+    multi_a_entries = 0
+    total_addresses = 0
 
     for e in entries:
         if not e.resolved_ip:
-            ip = dns_cache.get(e.host.lower())
-            if not ip:
+            ips = dns_cache.get(e.host.lower()) or []
+            if not ips:
                 dropped_invalid_dns += 1
                 continue
-            e.resolved_ip = ip
-        key = f"{e.resolved_ip}:{e.port}"
-        if key in seen_ip_port:
-            dropped_dupes += 1
-            continue
-        seen_ip_port.add(key)
-        deduped.append(e)
+            e.resolved_ips = list(ips)
+            e.resolved_ip = ips[0]
+        total_addresses += len(e.resolved_ips)
+        if len(e.resolved_ips) > 1:
+            multi_a_entries += 1
+        resolved.append(e)
 
     print(
-        f"[Dedupe] raw={len(entries)} -> unique_ip_port={len(deduped)} "
-        f"(dropped invalid_dns={dropped_invalid_dns}, duplicates={dropped_dupes})"
+        f"[DNS] resolved={len(resolved)}/{len(entries)} entries "
+        f"(addresses={total_addresses}, multi-A entries={multi_a_entries}, "
+        f"dropped invalid_dns={dropped_invalid_dns}); IP:Port dedupe deferred until after probing."
     )
-    return deduped
+    return resolved
 
 
 # ---------------------------------------------------------------------------
@@ -835,43 +1013,93 @@ async def tcp_prefilter(
 
     sem = asyncio.Semaphore(concurrency)
     alive: List[ServerEntry] = []
+    loop = asyncio.get_running_loop()
+    endpoint_cache: Dict[str, asyncio.Future] = {}
+
+    async def _probe_endpoint(ip: str, port: int) -> Optional[float]:
+        key = f"{ip}:{port}"
+        fut = endpoint_cache.get(key)
+        if fut is None:
+            fut = loop.create_future()
+            endpoint_cache[key] = fut
+            async with sem:
+                t0 = time.perf_counter()
+                latency: Optional[float] = None
+                try:
+                    reader, writer = await asyncio.wait_for(
+                        asyncio.open_connection(ip, port), timeout=timeout_s
+                    )
+                    latency = round((time.perf_counter() - t0) * 1000.0, 1)
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+                except Exception:
+                    latency = None
+                if not fut.done():
+                    fut.set_result(latency)
+        try:
+            return await fut
+        except Exception:
+            return None
 
     async def _probe(e: ServerEntry) -> None:
-        async with sem:
-            t0 = time.perf_counter()
-            try:
-                fut = asyncio.open_connection(e.resolved_ip, e.port)
-                reader, writer = await asyncio.wait_for(fut, timeout=timeout_s)
-                e.tcp_latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except Exception:
-                    pass
-                alive.append(e)
-            except Exception:
-                pass
+        ips = list(e.resolved_ips or ([e.resolved_ip] if e.resolved_ip else []))
+        if not ips:
+            return
+        # Try every DNS A record for this entry; keep the fastest TCP-alive one
+        # first and preserve the rest as ordered fallbacks for stage 1.
+        results = await asyncio.gather(*(_probe_endpoint(ip, e.port) for ip in ips))
+        alive_pairs = sorted(
+            [(lat, ip) for ip, lat in zip(ips, results) if lat is not None],
+            key=lambda item: item[0],
+        )
+        if not alive_pairs:
+            return
+        e.tcp_latency_ms = alive_pairs[0][0]
+        e.resolved_ip = alive_pairs[0][1]
+        # Only TCP-alive addresses need a stage-1 engine attempt; dead ones
+        # cannot carry a TCP-based proxy protocol anyway.
+        e.resolved_ips = [ip for _, ip in alive_pairs]
+        alive.append(e)
 
-    print(f"[TCP] Pre-filtering {len(tcp_candidates)} TCP endpoints (UDP-native bypassed: {len(udp_native)})...")
+    print(
+        f"[TCP] Pre-filtering {len(tcp_candidates)} TCP entries across all DNS A records "
+        f"(UDP-native bypassed: {len(udp_native)})..."
+    )
     t_start = time.perf_counter()
     await asyncio.gather(*(_probe(e) for e in tcp_candidates))
     elapsed = time.perf_counter() - t_start
     alive.sort(key=lambda e: e.tcp_latency_ms if e.tcp_latency_ms is not None else 999999.0)
-    print(f"[TCP] Done in {elapsed:.1f}s: {len(alive)}/{len(tcp_candidates)} TCP-alive, {len(udp_native)} UDP-native")
+    print(
+        f"[TCP] Done in {elapsed:.1f}s: {len(alive)}/{len(tcp_candidates)} TCP-alive "
+        f"(unique endpoints probed: {len(endpoint_cache)}), {len(udp_native)} UDP-native"
+    )
     return alive, udp_native
 
 
 # ---------------------------------------------------------------------------
 # Config builders for sing-box / Xray local SOCKS5 probe
 # ---------------------------------------------------------------------------
+def _probe_connect_host(e: ServerEntry) -> str:
+    """Address the engine actually connects to. We pin it to the specific DNS
+    A record being probed (while TLS SNI / Host headers keep the original
+    domain) so every A record can be tried independently."""
+    return (e.connect_ip or e.resolved_ip or e.host).strip()
+
+
 def build_singbox_outbound(e: ServerEntry) -> Optional[Dict[str, Any]]:
     p = e.params
+    addr = _probe_connect_host(e)
+    default_host = e.host if addr != e.host else ""
+
     if e.protocol == "vless":
         if not p.get("uuid"):
             return None
         ob: Dict[str, Any] = {
             "type": "vless", "tag": "proxy",
-            "server": e.host, "server_port": e.port,
+            "server": addr, "server_port": e.port,
             "uuid": p["uuid"],
         }
         if p.get("flow"):
@@ -892,7 +1120,7 @@ def build_singbox_outbound(e: ServerEntry) -> Optional[Dict[str, Any]]:
                 if p.get("sid"):
                     tls["reality"]["short_id"] = p["sid"]
             ob["tls"] = tls
-        tr = _build_singbox_transport(p)
+        tr = _build_singbox_transport(p, default_host)
         if tr:
             ob["transport"] = tr
         return ob
@@ -902,7 +1130,7 @@ def build_singbox_outbound(e: ServerEntry) -> Optional[Dict[str, Any]]:
             return None
         ob = {
             "type": "vmess", "tag": "proxy",
-            "server": e.host, "server_port": e.port,
+            "server": addr, "server_port": e.port,
             "uuid": p["uuid"],
             "security": p.get("security") or "auto",
             "alter_id": int(p["aid"]) if str(p.get("aid", "0")).isdigit() else 0,
@@ -916,7 +1144,7 @@ def build_singbox_outbound(e: ServerEntry) -> Optional[Dict[str, Any]]:
             if p.get("fp"):
                 tls["utls"] = {"enabled": True, "fingerprint": p["fp"]}
             ob["tls"] = tls
-        tr = _build_singbox_transport(p)
+        tr = _build_singbox_transport(p, default_host)
         if tr:
             ob["transport"] = tr
         return ob
@@ -926,7 +1154,7 @@ def build_singbox_outbound(e: ServerEntry) -> Optional[Dict[str, Any]]:
             return None
         ob = {
             "type": "trojan", "tag": "proxy",
-            "server": e.host, "server_port": e.port,
+            "server": addr, "server_port": e.port,
             "password": p["password"],
             "tls": {
                 "enabled": True,
@@ -934,7 +1162,7 @@ def build_singbox_outbound(e: ServerEntry) -> Optional[Dict[str, Any]]:
                 "insecure": p.get("allowInsecure") in ("1", "true") or p.get("insecure") in ("1", "true"),
             },
         }
-        tr = _build_singbox_transport(p)
+        tr = _build_singbox_transport(p, default_host)
         if tr:
             ob["transport"] = tr
         return ob
@@ -944,7 +1172,7 @@ def build_singbox_outbound(e: ServerEntry) -> Optional[Dict[str, Any]]:
             return None
         return {
             "type": "hysteria2", "tag": "proxy",
-            "server": e.host, "server_port": e.port,
+            "server": addr, "server_port": e.port,
             "password": p["password"],
             "tls": {
                 "enabled": True,
@@ -958,7 +1186,7 @@ def build_singbox_outbound(e: ServerEntry) -> Optional[Dict[str, Any]]:
             return None
         return {
             "type": "tuic", "tag": "proxy",
-            "server": e.host, "server_port": e.port,
+            "server": addr, "server_port": e.port,
             "uuid": p["uuid"],
             "password": p.get("password", ""),
             "congestion_control": p.get("congestion_control") or "bbr",
@@ -975,7 +1203,7 @@ def build_singbox_outbound(e: ServerEntry) -> Optional[Dict[str, Any]]:
             return None
         return {
             "type": "shadowsocks", "tag": "proxy",
-            "server": e.host, "server_port": e.port,
+            "server": addr, "server_port": e.port,
             "method": p["method"],
             "password": p["password"],
         }
@@ -983,7 +1211,7 @@ def build_singbox_outbound(e: ServerEntry) -> Optional[Dict[str, Any]]:
     if e.protocol == "socks5":
         ob = {
             "type": "socks", "tag": "proxy",
-            "server": e.host, "server_port": e.port,
+            "server": addr, "server_port": e.port,
             "version": "5",
         }
         if p.get("username"):
@@ -994,19 +1222,20 @@ def build_singbox_outbound(e: ServerEntry) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _build_singbox_transport(p: Dict[str, str]) -> Optional[Dict[str, Any]]:
+def _build_singbox_transport(p: Dict[str, str], default_host: str = "") -> Optional[Dict[str, Any]]:
     t = (p.get("type") or p.get("net") or "tcp").lower()
+    host = p.get("host") or default_host
     if t == "ws":
         tr: Dict[str, Any] = {"type": "ws", "path": p.get("path") or "/"}
-        if p.get("host"):
-            tr["headers"] = {"Host": p["host"]}
+        if host:
+            tr["headers"] = {"Host": host}
         return tr
     if t == "grpc":
         return {"type": "grpc", "service_name": p.get("serviceName") or p.get("path") or ""}
     if t in ("httpupgrade", "h2", "http"):
         tr = {"type": "httpupgrade" if t == "httpupgrade" else "http", "path": p.get("path") or "/"}
-        if p.get("host"):
-            tr["host"] = p["host"] if t == "httpupgrade" else [p["host"]]
+        if host:
+            tr["host"] = host if t == "httpupgrade" else [host]
         return tr
     return None
 
@@ -1038,13 +1267,15 @@ def build_xray_config(e: ServerEntry, socks_port: int) -> Optional[Dict[str, Any
     if e.protocol == "trojan" and not p.get("password"):
         return None
 
+    addr = _probe_connect_host(e)
+    default_host = (p.get("host") or (e.host if addr != e.host else ""))
     ob: Dict[str, Any] = {"tag": "proxy", "protocol": e.protocol}
     if e.protocol == "vless":
-        ob["settings"] = {"vnext": [{"address": e.host, "port": e.port, "users": [{"id": p["uuid"], "encryption": "none"}]}]}
+        ob["settings"] = {"vnext": [{"address": addr, "port": e.port, "users": [{"id": p["uuid"], "encryption": "none"}]}]}
     elif e.protocol == "vmess":
-        ob["settings"] = {"vnext": [{"address": e.host, "port": e.port, "users": [{"id": p["uuid"], "alterId": 0, "security": p.get("security") or "auto"}]}]}
+        ob["settings"] = {"vnext": [{"address": addr, "port": e.port, "users": [{"id": p["uuid"], "alterId": 0, "security": p.get("security") or "auto"}]}]}
     else:
-        ob["settings"] = {"servers": [{"address": e.host, "port": e.port, "password": p["password"]}]}
+        ob["settings"] = {"servers": [{"address": addr, "port": e.port, "password": p["password"]}]}
 
     sec = (p.get("security") or p.get("tls") or "none").lower()
     stream: Dict[str, Any] = {
@@ -1052,9 +1283,22 @@ def build_xray_config(e: ServerEntry, socks_port: int) -> Optional[Dict[str, Any
         "security": sec if sec in ("tls", "reality") else "none",
     }
     if stream["network"] == "xhttp":
-        stream["xhttpSettings"] = {"path": p.get("path") or "/", "host": p.get("host") or "", "mode": p.get("mode") or "auto"}
+        stream["xhttpSettings"] = {"path": p.get("path") or "/", "host": default_host, "mode": p.get("mode") or "auto"}
     if sec == "tls":
-        stream["tlsSettings"] = {"serverName": p.get("sni") or p.get("host") or e.host, "allowInsecure": True}
+        # Xray >= 26.6 removed allowInsecure entirely (even true => config error).
+        # Use standard certificate verification plus optional share-link pins.
+        tls_settings: Dict[str, Any] = {
+            "serverName": p.get("sni") or p.get("host") or e.host,
+        }
+        if p.get("alpn"):
+            tls_settings["alpn"] = [x.strip() for x in p["alpn"].split(",") if x.strip()]
+        if p.get("fp"):
+            tls_settings["fingerprint"] = p["fp"]
+        if p.get("pcs"):
+            tls_settings["pinnedPeerCertSha256"] = p["pcs"]
+        if p.get("vcn"):
+            tls_settings["verifyPeerCertByName"] = p["vcn"]
+        stream["tlsSettings"] = tls_settings
     elif sec == "reality" and p.get("pbk"):
         stream["realitySettings"] = {
             "serverName": p.get("sni") or e.host,
@@ -1404,42 +1648,66 @@ def http_via_socks(
         return None
 
 
-def fetch_exit_info(socks_port: int) -> Tuple[str, str]:
-    """Real exit IP and country code observed from outside through the tunnel."""
-    trace = http_via_socks(socks_port, "www.cloudflare.com", "/cdn-cgi/trace", scheme="https", timeout=5.0)
-    if trace and trace["status"] == 200:
-        text = trace["body"].decode("utf-8", errors="ignore")
-        data: Dict[str, str] = {}
-        for line in text.splitlines():
-            if "=" in line:
-                k, v = line.split("=", 1)
-                data[k.strip()] = v.strip()
-        ip = data.get("ip", "")
-        loc = data.get("loc", "").lower()
-        if ip and loc and loc != "xx":
-            return ip, loc
-        if ip:
-            # Cloudflare hides loc for some IPs; ask ip-api from the same exit.
-            api = http_via_socks(socks_port, "ip-api.com", "/json/?fields=status,countryCode,country,query", timeout=4.0)
-            if api and api["status"] == 200:
-                try:
-                    obj = json.loads(api["body"].decode("utf-8", errors="ignore"))
-                    if obj.get("countryCode"):
-                        return ip, str(obj["countryCode"]).lower()
-                except Exception:
-                    pass
-            return ip, ""
-    api = http_via_socks(socks_port, "ip-api.com", "/json/?fields=status,countryCode,country,query", timeout=4.0)
-    if api and api["status"] == 200:
-        try:
-            obj = json.loads(api["body"].decode("utf-8", errors="ignore"))
-            ip = str(obj.get("query") or "")
-            cc = str(obj.get("countryCode") or "").lower()
-            if ip:
-                return ip, cc
-        except Exception:
-            pass
+def _parse_cloudflare_trace(body: bytes) -> Tuple[str, str]:
+    text = body.decode("utf-8", errors="ignore")
+    data: Dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            data[k.strip()] = v.strip()
+    ip = data.get("ip", "")
+    loc = data.get("loc", "").lower()
+    if loc == "xx":
+        loc = ""
+    return ip, loc
+
+
+def _parse_exit_provider(name: str, body: bytes) -> Tuple[str, str]:
+    try:
+        obj = json.loads(body.decode("utf-8", errors="ignore"))
+    except Exception:
+        return "", ""
+    if not isinstance(obj, dict):
+        return "", ""
+    if name == "cloudflare_trace":
+        return _parse_cloudflare_trace(body)
+    if name == "ip-api":
+        if str(obj.get("status") or "").lower() == "fail":
+            return "", ""
+        return str(obj.get("query") or ""), str(obj.get("countryCode") or "").lower()
+    if name == "ipwho.is":
+        if obj.get("success") is False:
+            return "", ""
+        ip = str(obj.get("ip") or "")
+        cc = str(obj.get("country_code") or "").lower()
+        if not cc and isinstance(obj.get("connection"), dict):
+            cc = str(obj["connection"].get("country_code") or "").lower()
+        return ip, cc
+    if name == "ipinfo.io":
+        return str(obj.get("ip") or ""), str(obj.get("country") or "").lower()
     return "", ""
+
+
+def fetch_exit_info(socks_port: int) -> Tuple[str, str]:
+    """Real exit IP and country code observed from outside through the tunnel.
+    Tries multiple independent providers so a Cloudflare bot wall/outage or a
+    single provider failure does not hide the exit location."""
+    ip_only = ""
+    for name, host, path, scheme, timeout in EXIT_INFO_PROVIDERS:
+        res = http_via_socks(socks_port, host, path, scheme=scheme, timeout=timeout, max_bytes=8192)
+        if not res or res.get("status") not in (200, 301, 302):
+            continue
+        ip, cc = _parse_exit_provider(name, res.get("body") or b"")
+        if ip and cc:
+            return ip, cc
+        if ip and not ip_only:
+            ip_only = ip
+    return ip_only, ""
+
+
+def is_fake_proxy_exit(exit_ip: str, resolved_ip: str) -> bool:
+    """A transparent/fake proxy exits from the very server IP we connected to."""
+    return bool(exit_ip and resolved_ip and exit_ip.strip() == resolved_ip.strip())
 
 
 def parse_stun_mapped(packet: bytes) -> Optional[Tuple[str, int]]:
@@ -1605,7 +1873,7 @@ def check_dns_via_socks(socks_port: int, host: str = "www.google.com") -> Option
     except Exception:
         return None
     try:
-        for dns_ip in ("1.1.1.1", "8.8.8.8"):
+        for dns_ip in ("1.1.1.1", "8.8.8.8", "9.9.9.9"):
             tx_id = os.urandom(2)
             query = _dns_packet(host, tx_id)
             header = bytearray(10)
@@ -1657,6 +1925,15 @@ def measure_tls_handshake(socks_port: int, host: str = "www.cloudflare.com", por
         return None
 
 
+def measure_tls_handshake_any(socks_port: int, hosts: Sequence[str] = tuple(TLS_CHECK_HOSTS)) -> Tuple[Optional[float], str]:
+    """Try several independent TLS endpoints so one blocked provider is not fatal."""
+    for host in hosts:
+        ms = measure_tls_handshake(socks_port, host=host)
+        if ms is not None:
+            return ms, host
+    return None, ""
+
+
 def _stun_rtts_during_socks(socks_port: int, stun_ip: str, count: int = 5, timeout: float = 0.7) -> List[float]:
     try:
         ctrl, udp, relay = _socks5_udp_assoc(socks_port)
@@ -1693,23 +1970,29 @@ def _stun_rtts_during_socks(socks_port: int, stun_ip: str, count: int = 5, timeo
             pass
 
 
-def measure_speed_and_bloat(
-    socks_port: int, stun_ip: str, idle_latency_ms: Optional[float]
+def _download_speed_target(
+    socks_port: int,
+    target: Dict[str, Any],
+    stun_ip: str,
+    idle_latency_ms: Optional[float],
 ) -> Optional[Dict[str, Optional[float]]]:
-    """Download ~512 KB through the tunnel and probe STUN latency while the
-    download is running. Returns Mbps and bufferbloat (loaded RTT - idle RTT)."""
+    """Download ~512 KB from one target through the tunnel and sample STUN
+    latency while loaded. Returns None on HTTP error/block/timeout."""
     result: Dict[str, Any] = {"speed_mbps": None, "bufferbloat_ms": None, "bloat_max_ms": None}
-    host = "speed.cloudflare.com"
-    path = f"/__down?bytes={BURST_SPEED_BYTES}"
+    host = str(target["host"])
+    port = int(target.get("port") or 443)
+    path = str(target["path"])
+    use_tls = bool(target.get("tls", True))
     # Reader thread: only records bytes/elapsed, never touches the probe socket.
     state: Dict[str, Any] = {"bytes": 0, "elapsed": 0.0, "status": 0, "started": False, "done": False}
 
     def download() -> None:
         try:
-            s = _socks5_open(socks_port, host, 443, timeout=6.0)
+            s = _socks5_open(socks_port, host, port, timeout=6.0)
             try:
-                ctx = ssl.create_default_context()
-                s = ctx.wrap_socket(s, server_hostname=host)
+                if use_tls:
+                    ctx = ssl.create_default_context()
+                    s = ctx.wrap_socket(s, server_hostname=host)
                 s.settimeout(BURST_SPEED_TIMEOUT_S)
                 req = (
                     f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
@@ -1719,7 +2002,6 @@ def measure_speed_and_bloat(
                 state["started"] = True
                 s.sendall(req)
                 first = True
-                header_end = -1
                 head = b""
                 while True:
                     chunk = s.recv(65536)
@@ -1735,6 +2017,8 @@ def measure_speed_and_bloat(
                             state["bytes"] += max(0, len(head) - header_end - 4)
                             state["elapsed"] = max(1e-6, time.perf_counter() - send_at)
                             first = False
+                        elif len(head) > 8192:
+                            break
                         continue
                     state["bytes"] += len(chunk)
                     state["elapsed"] = max(1e-6, time.perf_counter() - send_at)
@@ -1773,6 +2057,49 @@ def measure_speed_and_bloat(
     return result
 
 
+def measure_speed_and_bloat(
+    socks_port: int, stun_ip: str, idle_latency_ms: Optional[float]
+) -> Optional[Dict[str, Optional[float]]]:
+    """Try independent speed targets. 403/429 or a Cloudflare block on one
+    target simply moves to the next; None means no usable measurement (not a
+    fatal server failure)."""
+    for target in SPEED_TARGETS:
+        info = _download_speed_target(socks_port, target, stun_ip, idle_latency_ms)
+        if info and info.get("speed_mbps") is not None:
+            info["speed_target"] = str(target["host"])
+            return info
+    return None
+
+
+def check_http_connectivity(socks_port: int) -> Optional[Dict[str, Any]]:
+    """Multi-target HTTP reachability check. Succeeds when any independent
+    target returns a 2xx/3xx response. Cloudflare 403/429 bot challenges are
+    NOT treated as a server failure: they prove HTTP works through the tunnel."""
+    blocked: Optional[Dict[str, Any]] = None
+    for host, path, scheme in HTTP_CONNECTIVITY_TARGETS:
+        res = http_via_socks(socks_port, host, path, scheme=scheme, timeout=4.5, max_bytes=4096)
+        if not res:
+            continue
+        status = int(res.get("status") or 0)
+        if 200 <= status < 400:
+            return {
+                "status": status,
+                "ttfb_ms": res.get("ttfb_ms"),
+                "host": host,
+                "blocked": False,
+            }
+        if status in (403, 429):
+            candidate = {
+                "status": status,
+                "ttfb_ms": res.get("ttfb_ms"),
+                "host": host,
+                "blocked": True,
+            }
+            if blocked is None or status == 429:
+                blocked = candidate
+    return blocked
+
+
 def check_services_via_socks(socks_port: int) -> Dict[str, Dict[str, Any]]:
     """Informational reachability for Roblox, Discord and YouTube through the
     tunnel. Never rejects a server: Cloudflare/bot walls can give false failures."""
@@ -1805,41 +2132,67 @@ def check_services_via_socks(socks_port: int) -> Dict[str, Dict[str, Any]]:
 
 
 def run_post_udp_checks(
-    socks_port: int, stun_targets: Sequence[Tuple[str, int]], stun_ip: str, idle_latency_ms: Optional[float]
-) -> Optional[Dict[str, Any]]:
-    # HTTP TTFB check: must open a real HTTP 204 through the tunnel.
-    http_res = http_via_socks(socks_port, "cp.cloudflare.com", "/generate_204", timeout=5.0, max_bytes=4096)
-    if not http_res or http_res["status"] != 204:
-        return None
+    socks_port: int,
+    stun_targets: Sequence[Tuple[str, int]],
+    stun_ip: str,
+    idle_latency_ms: Optional[float],
+    resolved_ip: str = "",
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Stage-2 quality measurements through the local SOCKS5 tunnel.
+    Returns (result, failure_reason); failure_reason is empty on success.
+    Missing speed measurement (all targets blocked/unavailable) is NOT fatal;
+    a measured speed below the minimum is."""
+    # HTTP reachability: multi-target, 2xx/3xx wins; Cloudflare 403/429 is tolerated.
+    http_res = check_http_connectivity(socks_port)
+    if not http_res:
+        return None, "http_failed"
     # DNS must resolve through the tunnel (dead DNS breaks browsing/game launchers).
     dns_ms = check_dns_via_socks(socks_port)
     if dns_ms is None:
-        return None
-    # Full TLS handshake confirms encrypted connections work and are not throttled.
-    tls_ms = measure_tls_handshake(socks_port)
+        return None, "dns_failed"
+    # Full TLS handshake against several independent endpoints.
+    tls_ms, tls_host = measure_tls_handshake_any(socks_port)
     if tls_ms is None:
-        return None
+        return None, "tls_failed"
     exit_ip, exit_cc = fetch_exit_info(socks_port)
+    if is_fake_proxy_exit(exit_ip, resolved_ip):
+        return {
+            "fake_proxy": True,
+            "exit_ip": exit_ip,
+            "exit_country_code": exit_cc,
+        }, FAKE_PROXY_REASON
     nat_type = detect_nat_type(socks_port, stun_targets)
     services = check_services_via_socks(socks_port)
     speed_info = measure_speed_and_bloat(socks_port, stun_ip, idle_latency_ms)
-    if not speed_info or speed_info["speed_mbps"] is None:
-        return None
-    if speed_info["speed_mbps"] < MIN_BURST_SPEED_MBPS:
-        return None
+    speed_mbps: Optional[float] = None
+    bloat_ms: Optional[float] = None
+    bloat_max_ms: Optional[float] = None
+    speed_target = ""
+    if speed_info:
+        speed_mbps = speed_info.get("speed_mbps")
+        bloat_ms = speed_info.get("bufferbloat_ms")
+        bloat_max_ms = speed_info.get("bloat_max_ms")
+        speed_target = str(speed_info.get("speed_target") or "")
+        if speed_mbps is not None and speed_mbps < MIN_BURST_SPEED_MBPS:
+            return None, "speed_too_low"
     return {
         "http_status": http_res["status"],
         "http_ttfb_ms": http_res["ttfb_ms"],
+        "http_blocked": bool(http_res.get("blocked")),
+        "http_target": http_res.get("host", ""),
         "dns_ms": dns_ms,
         "tls_ms": tls_ms,
-        "bufferbloat_ms": speed_info["bufferbloat_ms"],
-        "bloat_max_ms": speed_info["bloat_max_ms"],
+        "tls_host": tls_host,
+        "bufferbloat_ms": bloat_ms,
+        "bloat_max_ms": bloat_max_ms,
         "exit_ip": exit_ip,
         "exit_country_code": exit_cc,
         "nat_type": nat_type,
-        "speed_mbps": speed_info["speed_mbps"],
+        "speed_mbps": speed_mbps,
+        "speed_target": speed_target,
         "services": services,
-    }
+        "fake_proxy": False,
+    }, ""
 
 
 def wait_for_port(port: int, proc: subprocess.Popen, timeout_s: float = 2.8) -> bool:
@@ -1855,7 +2208,120 @@ def wait_for_port(port: int, proc: subprocess.Popen, timeout_s: float = 2.8) -> 
     return False
 
 
-def probe_single_server(
+def _stop_engine(proc: Optional[subprocess.Popen], cfg_path: Optional[str]) -> None:
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    if cfg_path:
+        try:
+            if os.path.exists(cfg_path):
+                os.remove(cfg_path)
+        except Exception:
+            pass
+
+
+def _start_engine(
+    e: ServerEntry,
+    singbox_bin: str,
+    xray_bin: Optional[str],
+    tmp_dir: str,
+) -> Tuple[Optional[subprocess.Popen], Optional[str], int]:
+    """Launch sing-box/Xray with a config for this server. Sets failure_stage
+    and returns (None, None, port) if the engine could not start."""
+    e.failure_stage = ""
+    socks_port = get_free_port()
+    use_xray = e.requires_xray and xray_bin is not None
+    if e.requires_xray and not use_xray:
+        e.failure_stage = "engine_unavailable"
+        return None, None, socks_port
+    cfg = build_xray_config(e, socks_port) if use_xray else build_singbox_config(e, socks_port)
+    if not cfg:
+        e.failure_stage = "config_invalid"
+        return None, None, socks_port
+
+    cfg_path = os.path.join(tmp_dir, f"cfg_{socks_port}_{random.randint(1000,9999)}.json")
+    try:
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+    except Exception:
+        e.failure_stage = "config_invalid"
+        return None, None, socks_port
+
+    cmd = [xray_bin, "run", "-c", cfg_path] if use_xray else [singbox_bin, "run", "-c", cfg_path]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        e.failure_stage = "engine_start_failed"
+        _stop_engine(None, cfg_path)
+        return None, None, socks_port
+    if not wait_for_port(socks_port, proc, timeout_s=2.8):
+        e.failure_stage = "engine_start_failed"
+        _stop_engine(proc, cfg_path)
+        return None, None, socks_port
+    return proc, cfg_path, socks_port
+
+
+def probe_udp_stage1(
+    e: ServerEntry,
+    singbox_bin: str,
+    xray_bin: Optional[str],
+    stun_ip: str,
+    tmp_dir: str,
+) -> Optional[Dict[str, Any]]:
+    """Stage 1 (fast): tunnel works and real UDP (STUN + burst + re-verify) passes.
+    A domain entry may have several DNS A records (e.resolved_ips); every
+    address is tried in order until one establishes the UDP tunnel. The
+    working address is pinned in resolved_ip/connect_ip for stage 2 and for
+    fake-proxy comparison, while TLS SNI / Host headers keep the domain."""
+    candidate_ips: List[str] = []
+    for ip in (e.resolved_ips or ([e.resolved_ip] if e.resolved_ip else [e.host])):
+        ip = (ip or "").strip()
+        if ip and ip not in candidate_ips:
+            candidate_ips.append(ip)
+    if not candidate_ips:
+        candidate_ips = [e.host]
+
+    failures: List[str] = []
+    for ip in candidate_ips:
+        e.connect_ip = ip
+        proc, cfg_path, socks_port = _start_engine(e, singbox_bin, xray_bin, tmp_dir)
+        if proc is None:
+            failure = e.failure_stage or "engine_start_failed"
+            failures.append(failure)
+            # Config/engine problems are independent of the chosen A record.
+            if failure in ("config_invalid", "engine_unavailable"):
+                break
+            continue
+        try:
+            res = socks5_udp_stun_probe(socks_port, stun_ip, stun_port=STUN_PORT)
+            if res:
+                e.resolved_ip = ip
+                e.failure_stage = "udp_passed"
+                return res
+            failures.append("stun_failed")
+        except Exception:
+            failures.append("probe_exception")
+        finally:
+            _stop_engine(proc, cfg_path)
+
+    e.connect_ip = ""
+    non_infra = [f for f in failures if f not in INFRA_FAILURE_STAGES]
+    if non_infra:
+        e.failure_stage = non_infra[-1]
+    elif failures:
+        e.failure_stage = failures[-1]
+    else:
+        e.failure_stage = "stun_failed"
+    return None
+
+
+def probe_quality_stage2(
     e: ServerEntry,
     singbox_bin: str,
     xray_bin: Optional[str],
@@ -1863,50 +2329,34 @@ def probe_single_server(
     tmp_dir: str,
     stun_targets: Optional[Sequence[Tuple[str, int]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    socks_port = get_free_port()
-    use_xray = e.requires_xray and xray_bin is not None
-    if e.requires_xray and not use_xray:
+    """Stage 2: quality measurements for stage-1 survivors only."""
+    proc, cfg_path, socks_port = _start_engine(e, singbox_bin, xray_bin, tmp_dir)
+    if proc is None:
         return None
-    cfg = build_xray_config(e, socks_port) if use_xray else build_singbox_config(e, socks_port)
-    if not cfg:
-        return None
-
-    cfg_path = os.path.join(tmp_dir, f"cfg_{socks_port}_{random.randint(1000,9999)}.json")
-    proc: Optional[subprocess.Popen] = None
     try:
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(cfg, f)
-        cmd = [xray_bin, "run", "-c", cfg_path] if use_xray else [singbox_bin, "run", "-c", cfg_path]
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not wait_for_port(socks_port, proc, timeout_s=2.8):
-            return None
-        res = socks5_udp_stun_probe(socks_port, stun_ip, stun_port=STUN_PORT)
-        if not res:
-            return None
-        extras = run_post_udp_checks(
-            socks_port, stun_targets or [(stun_ip, STUN_PORT)], stun_ip, res.get("latency_ms")
+        extras, reason = run_post_udp_checks(
+            socks_port,
+            stun_targets or [(stun_ip, STUN_PORT)],
+            stun_ip,
+            e.udp_latency_ms,
+            resolved_ip=e.resolved_ip,
         )
-        if not extras:
+        if extras is None:
+            e.failure_stage = reason or "post_checks_failed"
             return None
-        res.update(extras)
-        return res
+        if extras.get("fake_proxy"):
+            e.exit_ip = str(extras.get("exit_ip") or "")
+            e.exit_country_code = str(extras.get("exit_country_code") or "").lower()
+            e.exit_country = COUNTRY_NAMES.get(e.exit_country_code, e.exit_country_code.upper())
+            e.failure_stage = reason or FAKE_PROXY_REASON
+            return None
+        e.failure_stage = "passed"
+        return extras
     except Exception:
+        e.failure_stage = "quality_exception"
         return None
     finally:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=1.5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        try:
-            if os.path.exists(cfg_path):
-                os.remove(cfg_path)
-        except Exception:
-            pass
+        _stop_engine(proc, cfg_path)
 
 
 def assign_clean_names(servers: List[ServerEntry]) -> None:
@@ -1920,7 +2370,7 @@ def assign_clean_names(servers: List[ServerEntry]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Cloud Firestore Upload (Service Account OAuth2 + automatic <900 KB chunking)
+# Cloud Firestore Upload (OAuth2, atomic generation publish, <900 KB chunks)
 # ---------------------------------------------------------------------------
 DEFAULT_FIREBASE_PROJECT_ID = "invertible-pipe-452821-h7"
 MAX_FIRESTORE_PAYLOAD_BYTES = 850 * 1024  # Safe margin under 900 KB / 1 MiB limit
@@ -1998,19 +2448,34 @@ def _firestore_patch_doc(
         raise RuntimeError(f"Firestore PATCH {collection}/{doc_id} failed: HTTP {resp.status_code} -> {resp.text[:350]}")
 
 
-def _firestore_read_prev_chunk_count(base_url: str, collection: str, doc_id: str, headers: Dict[str, str]) -> int:
+def _firestore_read_fields(
+    base_url: str,
+    collection: str,
+    doc_id: str,
+    headers: Dict[str, str],
+    mask: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
     try:
-        resp = requests.get(
-            f"{base_url}/{collection}/{doc_id}?mask.fieldPaths=chunk_count",
-            headers=headers,
-            timeout=15,
-        )
+        url = f"{base_url}/{collection}/{doc_id}"
+        if mask:
+            url += "?" + "&".join(f"mask.fieldPaths={field}" for field in mask)
+        resp = requests.get(url, headers=headers, timeout=20)
         if resp.status_code != 200:
-            return 0
-        fields = resp.json().get("fields") or {}
-        raw = (fields.get("chunk_count") or {}).get("integerValue")
-        return int(raw) if raw is not None else 0
+            return {}
+        return resp.json().get("fields") or {}
     except Exception:
+        return {}
+
+
+def _fields_string(fields: Dict[str, Any], key: str) -> str:
+    return str((fields.get(key) or {}).get("stringValue") or "")
+
+
+def _fields_int(fields: Dict[str, Any], key: str) -> int:
+    raw = (fields.get(key) or {}).get("integerValue")
+    try:
+        return int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
         return 0
 
 
@@ -2021,45 +2486,232 @@ def _firestore_delete_doc(base_url: str, collection: str, doc_id: str, headers: 
         pass
 
 
-def load_previous_history(
+def _generation_chunk_doc_id(doc_id: str, generation_id: str, idx: int) -> str:
+    return f"{doc_id}_g_{generation_id}_chunk_{idx}"
+
+
+def _new_generation_id() -> str:
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + os.urandom(4).hex()
+
+
+def _read_manifest_servers(
+    base_url: str,
+    collection: str,
+    doc_id: str,
+    fields: Dict[str, Any],
+    headers: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    payload_json = _fields_string(fields, "payload_json")
+    if payload_json:
+        try:
+            data = json.loads(payload_json)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+    chunk_count = _fields_int(fields, "chunk_count")
+    if chunk_count <= 0:
+        return []
+    generation_id = _fields_string(fields, "generation_id")
+    servers: List[Dict[str, Any]] = []
+    for idx in range(chunk_count):
+        chunk_doc_id = (
+            _generation_chunk_doc_id(doc_id, generation_id, idx)
+            if generation_id
+            else f"{doc_id}_chunk_{idx}"
+        )
+        ch_fields = _firestore_read_fields(base_url, collection, chunk_doc_id, headers)
+        chunk_json = _fields_string(ch_fields, "payload_json")
+        if not chunk_json:
+            continue
+        try:
+            data = json.loads(chunk_json)
+            if isinstance(data, list):
+                servers.extend(data)
+        except Exception:
+            continue
+    return servers
+
+
+def _history_doc_id(doc_id: str) -> str:
+    return f"{doc_id}{HISTORY_DOC_SUFFIX}"
+
+
+def _encode_history_entry(entry: Dict[str, Any]) -> str:
+    return "|".join([
+        str(entry.get("window") or ""),
+        str(entry.get("last_success") or ""),
+        str(int(entry.get("last_seen_epoch") or 0)),
+        str(entry.get("first_seen") or ""),
+    ])
+
+
+def _decode_history_entry(raw: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(raw, dict):
+        raw = _encode_history_entry(raw)
+    if not isinstance(raw, str) or not raw:
+        return None
+    parts = raw.split("|", 3)
+    if len(parts) < 3:
+        return None
+    window = "".join(ch for ch in parts[0] if ch in "01")[-HISTORY_WINDOW:]
+    try:
+        last_seen_epoch = int(parts[2])
+    except (TypeError, ValueError):
+        last_seen_epoch = 0
+    return {
+        "window": window,
+        "last_success": parts[1],
+        "last_seen_epoch": last_seen_epoch,
+        "first_seen": parts[3] if len(parts) > 3 else "",
+    }
+
+
+def _update_history_window(previous_window: str, passed: bool) -> str:
+    bits = "".join(ch for ch in (previous_window or "") if ch in "01")
+    bits += "1" if passed else "0"
+    return bits[-HISTORY_WINDOW:]
+
+
+def _window_stats(window: str) -> Dict[str, Any]:
+    bits = "".join(ch for ch in (window or "") if ch in "01")[-HISTORY_WINDOW:]
+    length = len(bits)
+    passes = bits.count("1")
+    streak = 0
+    for ch in reversed(bits):
+        if ch == "1":
+            streak += 1
+        else:
+            break
+    uptime = round((passes * 100.0) / length, 1) if length else 0.0
+    history_score = round(min(1.0, passes / float(HISTORY_WINDOW)), 3)
+    return {
+        "streak": streak,
+        "runs_seen": length,
+        "uptime_percent": uptime,
+        "history_score": history_score,
+        "passes": passes,
+    }
+
+
+def _seed_history_entry_from_server(srv: Dict[str, Any], now_epoch: int) -> Dict[str, Any]:
+    """First-run migration: derive an initial window from the old published
+    record (streak/runs_seen) so existing stable servers are not reset."""
+    try:
+        streak = max(0, int(srv.get("streak") or 0))
+    except (TypeError, ValueError):
+        streak = 0
+    try:
+        runs_seen = max(0, int(srv.get("runs_seen") or 0))
+    except (TypeError, ValueError):
+        runs_seen = 0
+    ones = max(1, min(HISTORY_WINDOW, streak or runs_seen or 1))
+    last_success = str(srv.get("last_success") or srv.get("last_seen") or "")
+    first_seen = str(srv.get("first_seen") or last_success)
+    return {
+        "window": "1" * ones,
+        "last_success": last_success,
+        "last_seen_epoch": now_epoch,
+        "first_seen": first_seen,
+    }
+
+
+def load_history_store(
     project_id: str,
     collection: str = "vpngs",
     doc_id: str = "udp_servers",
-) -> Tuple[Dict[str, Dict[str, Any]], int]:
-    """Read the previous run's server list from Firestore and return
-    (id -> history dict, previous total runs). Old lists without history count as 1."""
+) -> Dict[str, Dict[str, Any]]:
+    """Load the lightweight history document (canonical_id -> last <=12 results)."""
     try:
         headers, sa_project_id = _get_firestore_auth_headers()
         effective_project = (project_id or sa_project_id or DEFAULT_FIREBASE_PROJECT_ID).strip()
         base_url = f"https://firestore.googleapis.com/v1/projects/{effective_project}/databases/(default)/documents"
-        resp = requests.get(f"{base_url}/{collection}/{doc_id}", headers=headers, timeout=20)
-        if resp.status_code != 200:
-            return {}, 0
-        fields = resp.json().get("fields") or {}
-        def read_str(key: str) -> str:
-            return str((fields.get(key) or {}).get("stringValue") or "")
-        try:
-            prev_total_runs = int((fields.get("total_runs") or {}).get("integerValue") or 0)
-        except (TypeError, ValueError):
-            prev_total_runs = 0
-        prev_updated_at = read_str("updated_at")
-        payload_json = read_str("payload_json")
-        chunk_count = int((fields.get("chunk_count") or {}).get("integerValue") or 0)
-        servers: List[Dict[str, Any]] = []
-        if payload_json:
-            servers = json.loads(payload_json)
-        elif chunk_count > 0:
-            for idx in range(chunk_count):
-                ch = requests.get(
-                    f"{base_url}/{collection}/{doc_id}_chunk_{idx}", headers=headers, timeout=20
-                )
-                if ch.status_code != 200:
-                    continue
-                ch_fields = ch.json().get("fields") or {}
-                chunk_json = str((ch_fields.get("payload_json") or {}).get("stringValue") or "")
-                if chunk_json:
-                    servers.extend(json.loads(chunk_json))
+        fields = _firestore_read_fields(base_url, collection, _history_doc_id(doc_id), headers)
+        raw = _fields_string(fields, "history_json")
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return {}
+        store: Dict[str, Dict[str, Any]] = {}
+        for sid, raw_entry in data.items():
+            entry = _decode_history_entry(raw_entry)
+            if entry is not None:
+                store[str(sid)] = entry
+        print(f"[History] Loaded persistent history for {len(store)} servers.")
+        return store
+    except Exception as exc:
+        print(f"[History][WARN] Could not read persistent history: {exc.__class__.__name__}")
+        return {}
+
+
+def save_history_store(
+    project_id: str,
+    collection: str,
+    doc_id: str,
+    store: Dict[str, Dict[str, Any]],
+    updated_at: str,
+) -> bool:
+    """Persist the lightweight history document after a successful publish.
+    Keeps the newest HISTORY_MAX_ENTRIES entries and caps serialized size."""
+    try:
+        headers, sa_project_id = _get_firestore_auth_headers()
+        effective_project = (project_id or sa_project_id or DEFAULT_FIREBASE_PROJECT_ID).strip()
+        base_url = f"https://firestore.googleapis.com/v1/projects/{effective_project}/databases/(default)/documents"
+        ordered = sorted(
+            store.items(),
+            key=lambda kv: int(kv[1].get("last_seen_epoch") or 0),
+            reverse=True,
+        )[:HISTORY_MAX_ENTRIES]
+        entries: List[Tuple[str, str]] = [
+            (str(sid), _encode_history_entry(entry)) for sid, entry in ordered
+        ]
+        while True:
+            raw = json.dumps(dict(entries), ensure_ascii=False, separators=(",", ":"))
+            if len(raw.encode("utf-8")) <= HISTORY_MAX_DOC_BYTES or len(entries) <= 50:
+                break
+            entries = entries[: max(50, int(len(entries) * 0.8))]
+        _firestore_patch_doc(
+            base_url,
+            collection,
+            _history_doc_id(doc_id),
+            {
+                "schema_version": 2,
+                "updated_at": updated_at,
+                "history_json": raw,
+            },
+            headers,
+        )
+        print(
+            f"[History] Saved persistent history for {len(entries)} servers "
+            f"({len(raw.encode('utf-8')) / 1024.0:.1f} KB)."
+        )
+        return True
+    except Exception as exc:
+        print(f"[History][WARN] Could not save persistent history: {exc.__class__.__name__}: {exc}")
+        return False
+
+
+def load_previous_history(
+    project_id: str,
+    collection: str = "vpngs",
+    doc_id: str = "udp_servers",
+) -> Tuple[Dict[str, Dict[str, Any]], int, int, Dict[str, Dict[str, Any]]]:
+    """Read the previous run's server list from Firestore and return
+    (id -> history dict, previous total runs, previous published count,
+     published servers by id/legacy alias).
+    Old lists without history/count fields count as 1/0."""
+    try:
+        headers, sa_project_id = _get_firestore_auth_headers()
+        effective_project = (project_id or sa_project_id or DEFAULT_FIREBASE_PROJECT_ID).strip()
+        base_url = f"https://firestore.googleapis.com/v1/projects/{effective_project}/databases/(default)/documents"
+        fields = _firestore_read_fields(base_url, collection, doc_id, headers)
+        if not fields:
+            return {}, 0, 0, {}
+        prev_total_runs = _fields_int(fields, "total_runs")
+        prev_updated_at = _fields_string(fields, "updated_at")
+        servers = _read_manifest_servers(base_url, collection, doc_id, fields, headers)
         history: Dict[str, Dict[str, Any]] = {}
+        servers_by_id: Dict[str, Dict[str, Any]] = {}
         max_runs_seen = 1
         for srv in servers:
             if not isinstance(srv, dict):
@@ -2078,20 +2730,53 @@ def load_previous_history(
             max_runs_seen = max(max_runs_seen, runs_seen)
             first_seen = str(srv.get("first_seen") or prev_updated_at or "")
             last_seen = str(srv.get("last_seen") or prev_updated_at or "")
-            history[sid] = {
+            entry = {
                 "streak": streak,
                 "runs_seen": runs_seen,
                 "first_seen": first_seen,
                 "last_seen": last_seen,
             }
+            keys = {sid}
+            raw_link = str(srv.get("link") or "")
+            if raw_link:
+                keys.add(hashlib.sha256(raw_link.encode("utf-8", errors="ignore")).hexdigest()[:16])
+            for key in keys:
+                history[key] = entry
+                servers_by_id[key] = srv
         if prev_total_runs <= 0:
             # Legacy manifest without total_runs: infer a safe lower bound.
             prev_total_runs = max_runs_seen
-        print(f"[History] Loaded history for {len(history)} previous servers (runs={prev_total_runs}).")
-        return history, prev_total_runs
+        previous_count = max(len(servers), _fields_int(fields, "total_udp_passed"))
+        print(
+            f"[History] Loaded previous published list for {len(servers)} servers "
+            f"(aliases={len(history)}, runs={prev_total_runs})."
+        )
+        return history, prev_total_runs, previous_count, servers_by_id
     except Exception as exc:
         print(f"[History][WARN] Could not read previous history: {exc.__class__.__name__}")
-        return {}, 0
+        return {}, 0, 0, {}
+
+
+def _parse_generations_json(raw: str) -> List[Dict[str, Any]]:
+    try:
+        data = json.loads(raw) if raw else []
+    except Exception:
+        return []
+    result: List[Dict[str, Any]] = []
+    if not isinstance(data, list):
+        return result
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        gen_id = str(item.get("id") or "").strip()
+        if not gen_id:
+            continue
+        try:
+            chunk_count = max(0, int(item.get("chunk_count") or 0))
+        except (TypeError, ValueError):
+            chunk_count = 0
+        result.append({"id": gen_id, "chunk_count": chunk_count})
+    return result
 
 
 def upload_to_firestore(
@@ -2104,14 +2789,28 @@ def upload_to_firestore(
     effective_project = (project_id or sa_project_id or DEFAULT_FIREBASE_PROJECT_ID).strip()
     base_url = f"https://firestore.googleapis.com/v1/projects/{effective_project}/databases/(default)/documents"
 
-    prev_chunks = _firestore_read_prev_chunk_count(base_url, collection, doc_id, headers)
+    prev_fields = _firestore_read_fields(base_url, collection, doc_id, headers)
+    prev_generation_id = _fields_string(prev_fields, "generation_id")
+    prev_chunk_count = _fields_int(prev_fields, "chunk_count")
+    prev_legacy_chunks = prev_chunk_count if (prev_chunk_count > 0 and not prev_generation_id) else 0
+
+    # Existing generations are tracked in the manifest because Firestore REST
+    # cannot list sub-documents without a query index. Keep only the newest two.
+    prior_generations = _parse_generations_json(_fields_string(prev_fields, "generations_json"))
+    if prev_generation_id and prev_chunk_count > 0 and not any(
+        g["id"] == prev_generation_id for g in prior_generations
+    ):
+        prior_generations.insert(0, {"id": prev_generation_id, "chunk_count": prev_chunk_count})
 
     servers: List[Dict[str, Any]] = payload["servers"]
     single_json = json.dumps(servers, ensure_ascii=False, separators=(",", ":"))
     single_bytes = len(single_json.encode("utf-8"))
+    payload_sha256 = hashlib.sha256(single_json.encode("utf-8")).hexdigest()
+    generation_id = _new_generation_id()
 
     manifest: Dict[str, Any] = {
         "schema_version": int(payload.get("schema_version", 2)),
+        "contract_version": str(payload.get("contract_version", CONTRACT_VERSION)),
         "total_runs": int(payload.get("total_runs", 1)),
         "updated_at": payload["updated_at"],
         "updated_at_epoch_ms": int(payload["updated_at_epoch_ms"]),
@@ -2122,50 +2821,264 @@ def upload_to_firestore(
         "total_scanned": int(payload.get("total_scanned", 0)),
         "total_udp_passed": int(payload.get("total_udp_passed", len(servers))),
         "sources_json": json.dumps(payload.get("sources", {}), ensure_ascii=False, separators=(",", ":")),
+        "generation_id": generation_id,
+        "payload_sha256": payload_sha256,
     }
 
     if single_bytes <= MAX_FIRESTORE_PAYLOAD_BYTES:
+        new_chunks = 0
+        generations = [{"id": generation_id, "chunk_count": 0}] + [
+            g for g in prior_generations if g["id"] != generation_id
+        ]
         manifest["chunk_count"] = 0
         manifest["payload_json"] = single_json
+        manifest["generations_json"] = json.dumps(
+            generations[:KEEP_GENERATIONS], ensure_ascii=False, separators=(",", ":")
+        )
         print(
             f"[Firestore] Uploading {len(servers)} servers in 1 document "
-            f"({collection}/{doc_id}, {single_bytes / 1024.0:.1f} KB)..."
+            f"({collection}/{doc_id}, generation={generation_id}, {single_bytes / 1024.0:.1f} KB)..."
         )
+        # A single document is inherently atomic; one PATCH publishes it.
         _firestore_patch_doc(base_url, collection, doc_id, manifest, headers)
-        new_chunks = 0
+        discarded_generations = generations[KEEP_GENERATIONS:]
     else:
         chunks = _chunk_servers(servers, MAX_FIRESTORE_PAYLOAD_BYTES)
         new_chunks = len(chunks)
         print(
             f"[Firestore] Payload is {single_bytes / 1024.0:.1f} KB (> {MAX_FIRESTORE_PAYLOAD_BYTES // 1024} KB); "
-            f"splitting into {new_chunks} chunk docs..."
+            f"uploading generation {generation_id} as {new_chunks} chunk docs..."
         )
-        # Write chunks BEFORE updating the manifest so clients never read a broken state.
-        for idx, chunk_json in enumerate(chunks):
-            chunk_doc_id = f"{doc_id}_chunk_{idx}"
-            _firestore_patch_doc(
+        # Upload immutable generation-scoped chunks BEFORE swapping the manifest.
+        uploaded_doc_ids: List[str] = []
+        try:
+            for idx, chunk_json in enumerate(chunks):
+                chunk_doc_id = _generation_chunk_doc_id(doc_id, generation_id, idx)
+                _firestore_patch_doc(
+                    base_url,
+                    collection,
+                    chunk_doc_id,
+                    {
+                        "generation_id": generation_id,
+                        "chunk_index": idx,
+                        "chunk_count": new_chunks,
+                        "updated_at": payload["updated_at"],
+                        "payload_json": chunk_json,
+                    },
+                    headers,
+                )
+                uploaded_doc_ids.append(chunk_doc_id)
+                print(
+                    f"[Firestore] Uploaded {collection}/{chunk_doc_id} "
+                    f"({len(chunk_json.encode('utf-8')) / 1024.0:.1f} KB)."
+                )
+
+            generations = [{"id": generation_id, "chunk_count": new_chunks}] + [
+                g for g in prior_generations if g["id"] != generation_id
+            ]
+            manifest["chunk_count"] = new_chunks
+            manifest["payload_json"] = ""
+            manifest["generations_json"] = json.dumps(
+                generations[:KEEP_GENERATIONS], ensure_ascii=False, separators=(",", ":")
+            )
+            # Publish atomically with one manifest PATCH. Clients only see the
+            # complete old generation or the complete new generation.
+            _firestore_patch_doc(base_url, collection, doc_id, manifest, headers)
+            discarded_generations = generations[KEEP_GENERATIONS:]
+        except Exception:
+            # The manifest still points to the previous generation; remove our
+            # orphaned new chunks so a failed run leaves no garbage behind.
+            for chunk_doc_id in uploaded_doc_ids:
+                _firestore_delete_doc(base_url, collection, chunk_doc_id, headers)
+            raise
+
+    # Best-effort cleanup AFTER the manifest has switched successfully.
+    cleaned = 0
+    for old in discarded_generations:
+        for idx in range(int(old.get("chunk_count") or 0)):
+            _firestore_delete_doc(
                 base_url,
                 collection,
-                chunk_doc_id,
-                {
-                    "chunk_index": idx,
-                    "updated_at": payload["updated_at"],
-                    "payload_json": chunk_json,
-                },
+                _generation_chunk_doc_id(doc_id, str(old["id"]), idx),
                 headers,
             )
-            print(f"[Firestore] Uploaded {collection}/{chunk_doc_id} ({len(chunk_json.encode('utf-8')) / 1024.0:.1f} KB).")
-        manifest["chunk_count"] = new_chunks
-        manifest["payload_json"] = ""
-        _firestore_patch_doc(base_url, collection, doc_id, manifest, headers)
+            cleaned += 1
+    # Legacy chunk documents (pre-generation layout) are no longer referenced
+    # once the new manifest with generation_id is live.
+    for idx in range(prev_legacy_chunks):
+        _firestore_delete_doc(base_url, collection, f"{doc_id}_chunk_{idx}", headers)
+        cleaned += 1
+    if cleaned:
+        print(f"[Firestore] Cleaned up {cleaned} old chunk document(s).")
 
-    # Best-effort cleanup of stale chunk documents if chunk_count shrank.
-    if prev_chunks > new_chunks:
-        for idx in range(new_chunks, prev_chunks):
-            _firestore_delete_doc(base_url, collection, f"{doc_id}_chunk_{idx}", headers)
-        print(f"[Firestore] Cleaned up {prev_chunks - new_chunks} stale chunk document(s).")
+    print(
+        f"[Firestore] Upload succeeded to {effective_project}/{collection}/{doc_id} "
+        f"(generation={generation_id}, chunks={new_chunks}, sha256={payload_sha256[:12]}...)."
+    )
 
-    print(f"[Firestore] Upload succeeded to {effective_project}/{collection}/{doc_id} (chunks={new_chunks}).")
+
+DEFAULT_CONTRACT_VECTORS = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "contract",
+    "canonical_id_vectors.json",
+)
+
+
+def run_contract_self_test(vectors_path: str = DEFAULT_CONTRACT_VECTORS) -> int:
+    """Python half of the cross-language canonical ID contract test."""
+    with open(vectors_path, "r", encoding="utf-8") as f:
+        vectors = json.load(f)
+    failures = 0
+    for vector in vectors:
+        name = str(vector.get("name") or vector.get("link") or "vector")
+        link = str(vector["link"])
+        entry = parse_link(link, "FlareFeed", "", "")
+        if entry is None:
+            print(f"FAIL {name}: parser returned None")
+            failures += 1
+            continue
+        expected_id = str(vector["canonical_id"])
+        expected_hash = str(vector["config_hash"])
+        if entry.stable_id != expected_id:
+            print(f"FAIL {name}: canonical_id {entry.stable_id} != {expected_id}")
+            failures += 1
+        elif entry.config_hash != expected_hash:
+            print(f"FAIL {name}: config_hash {entry.config_hash} != {expected_hash}")
+            failures += 1
+        elif entry.protocol and entry.remark and entry.stable_id != parse_link(
+            link.split("#", 1)[0] + "#renamed-fragment", "FlareFeed", "", ""
+        ).stable_id:
+            print(f"FAIL {name}: fragment rename changed canonical_id")
+            failures += 1
+        else:
+            print(f"PASS {name}: {entry.stable_id}")
+
+    # A tiny gate sanity test keeps the safety policy executable locally.
+    gate_cases = [
+        ((100, 30, 100, 0, False), True),
+        ((100, 29, 100, 0, False), False),
+        ((100, 5, 100, 0, False), False),
+        ((100, 5, 100, 0, True), True),
+        ((100, 100, 100, 20, False), False),
+        ((100, 100, 9, 9, False), True),
+    ]
+    for (prev, cur, attempted, engine_fail, force), expected in gate_cases:
+        allowed, reasons = evaluate_health_gate(prev, cur, attempted, engine_fail, force)
+        if allowed != expected:
+            print(f"FAIL health gate {(prev, cur, attempted, engine_fail, force)} -> {allowed} {reasons}")
+            failures += 1
+    if failures == 0:
+        print(f"Contract self-test passed: {len(vectors)} vectors + {len(gate_cases)} gate cases.")
+    return 1 if failures else 0
+
+
+# ---------------------------------------------------------------------------
+# Engine config preflight (validates every protocol config we build)
+# ---------------------------------------------------------------------------
+def _preflight_samples() -> List[ServerEntry]:
+    uuid = "11111111-2222-4333-8444-555555555555"
+    reality_pbk = base64.urlsafe_b64encode(bytes(range(32))).decode("ascii").rstrip("=")
+    return [
+        ServerEntry("vless", "example.com", 443, "", params={
+            "uuid": uuid, "security": "tls", "sni": "example.com",
+            "type": "ws", "path": "/", "host": "example.com",
+        }),
+        ServerEntry("vless", "example.com", 443, "", params={
+            "uuid": uuid, "security": "reality", "sni": "www.example.com",
+            "pbk": reality_pbk, "sid": "abcd", "fp": "chrome", "type": "tcp",
+        }),
+        ServerEntry("vmess", "example.com", 443, "", params={
+            "uuid": uuid, "security": "auto", "aid": "0", "net": "tcp",
+            "tls": "tls", "sni": "example.com",
+        }),
+        ServerEntry("trojan", "example.com", 443, "", params={
+            "password": "test-password", "security": "tls",
+            "sni": "example.com", "net": "tcp",
+        }),
+        ServerEntry("shadowsocks", "example.com", 8388, "", params={
+            "method": "aes-256-gcm", "password": "test-password",
+        }),
+        ServerEntry("hysteria2", "example.com", 443, "", params={
+            "password": "test-password", "sni": "example.com",
+        }),
+        ServerEntry("socks5", "example.com", 1080, "", params={}),
+        ServerEntry("vless", "example.com", 443, "", params={
+            "uuid": uuid, "security": "tls", "sni": "example.com",
+            "type": "xhttp", "path": "/xhttp", "host": "example.com", "mode": "auto",
+        }),
+    ]
+
+
+def run_engine_preflight(singbox_bin: str, xray_bin: Optional[str]) -> int:
+    """Build representative configs with the exact production builders and run
+    `sing-box check` / `xray run -test` before the real scan starts."""
+    failures = 0
+    checks = 0
+    samples = _preflight_samples()
+    with tempfile.TemporaryDirectory(prefix="vpngs_preflight_") as tmp_dir:
+        for idx, entry in enumerate(samples):
+            if entry.requires_xray:
+                continue
+            cfg = build_singbox_config(entry, 1080)
+            if not cfg:
+                print(f"FAIL preflight sing-box {entry.protocol}: builder returned None")
+                failures += 1
+                continue
+            checks += 1
+            cfg_path = os.path.join(tmp_dir, f"sb_{idx}_{entry.protocol}.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+            try:
+                proc = subprocess.run(
+                    [singbox_bin, "check", "-c", cfg_path],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=25,
+                )
+                if proc.returncode != 0:
+                    print(f"FAIL preflight sing-box {entry.protocol}: {(proc.stdout or '').strip()[:400]}")
+                    failures += 1
+                else:
+                    print(f"PASS preflight sing-box {entry.protocol}")
+            except Exception as exc:
+                print(f"FAIL preflight sing-box {entry.protocol}: {exc}")
+                failures += 1
+
+        for idx, entry in enumerate(samples):
+            if not entry.requires_xray:
+                continue
+            cfg = build_xray_config(entry, 1080)
+            if not cfg:
+                print(f"FAIL preflight xray {entry.protocol}: builder returned None")
+                failures += 1
+                continue
+            checks += 1
+            cfg_path = os.path.join(tmp_dir, f"xr_{idx}_{entry.protocol}.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+            if not xray_bin:
+                print(f"FAIL preflight xray {entry.protocol}: xray binary not found")
+                failures += 1
+                continue
+            try:
+                proc = subprocess.run(
+                    [xray_bin, "run", "-test", "-c", cfg_path],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=25,
+                )
+                if proc.returncode != 0:
+                    print(f"FAIL preflight xray {entry.protocol}: {(proc.stdout or '').strip()[-400:]}")
+                    failures += 1
+                else:
+                    print(f"PASS preflight xray {entry.protocol}")
+            except Exception as exc:
+                print(f"FAIL preflight xray {entry.protocol}: {exc}")
+                failures += 1
+
+    if failures == 0:
+        print(f"Engine preflight passed: {checks} configs validated (sing-box check + xray run -test).")
+    else:
+        print(f"Engine preflight failed: {failures} of {checks} configs invalid.", file=sys.stderr)
+    return 1 if failures else 0
 
 
 # ---------------------------------------------------------------------------
@@ -2176,22 +3089,37 @@ def main() -> int:
     parser.add_argument("--singbox", default=shutil.which("sing-box") or "sing-box")
     parser.add_argument("--xray", default=shutil.which("xray") or "")
     parser.add_argument("--output", default="servers-udp.json")
-    parser.add_argument("--max-udp-candidates", type=int, default=450)
-    parser.add_argument("--max-passed", type=int, default=250)
-    parser.add_argument("--udp-workers", type=int, default=16)
+    parser.add_argument("--max-udp-candidates", type=int, default=600,
+                        help="Max candidate entries for stage-1 probing (IP:Port duplicates are kept until after probing)")
+    parser.add_argument("--max-passed", type=int, default=0,
+                        help="Final list cap applied AFTER ranking (0 = no cap / no early stop)")
+    parser.add_argument("--udp-workers", type=int, default=16,
+                        help="Stage-1 UDP probe workers")
+    parser.add_argument("--quality-workers", type=int, default=6,
+                        help="Stage-2 quality measurement workers (6-8 recommended)")
     parser.add_argument("--tcp-timeout", type=float, default=1.8)
     parser.add_argument("--tcp-concurrency", type=int, default=350)
     parser.add_argument("--upload-firestore", action="store_true")
+    parser.add_argument("--force-publish", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--preflight", action="store_true",
+                        help="Validate representative engine configs, then exit")
+    parser.add_argument("--contract-vectors", default=DEFAULT_CONTRACT_VECTORS)
     parser.add_argument("--firebase-project", default=os.environ.get("FIREBASE_PROJECT_ID", DEFAULT_FIREBASE_PROJECT_ID))
     parser.add_argument("--firestore-collection", default="vpngs")
     parser.add_argument("--firestore-doc", default="udp_servers")
     args = parser.parse_args()
+
+    if args.self_test:
+        return run_contract_self_test(args.contract_vectors)
 
     if not shutil.which(args.singbox) and not os.path.isfile(args.singbox):
         print(f"[ERROR] sing-box binary not found: {args.singbox}", file=sys.stderr)
         return 2
     xray_bin = args.xray if (args.xray and (shutil.which(args.xray) or os.path.isfile(args.xray))) else None
     print(f"[Init] sing-box={args.singbox}, xray={xray_bin or 'not-found'}")
+    if args.preflight:
+        return run_engine_preflight(args.singbox, xray_bin)
 
     stun_ip = socket.gethostbyname(STUN_HOST)
     print(f"[Init] STUN server {STUN_HOST} -> {stun_ip}:{STUN_PORT}")
@@ -2215,13 +3143,15 @@ def main() -> int:
         print("[ERROR] Zero entries parsed from feeds.", file=sys.stderr)
         return 4
 
-    deduped = asyncio.run(resolve_and_dedupe(raw_entries))
-    if not deduped:
-        print("[ERROR] Zero entries survived DNS validation & IP:Port deduplication.", file=sys.stderr)
+    # Resolve every A record per domain; keep same-IP:Port links so a broken
+    # link cannot hide a working one (IP:Port dedupe happens AFTER probing).
+    resolved_entries = asyncio.run(resolve_all_addresses(raw_entries))
+    if not resolved_entries:
+        print("[ERROR] Zero entries survived DNS validation.", file=sys.stderr)
         return 5
 
     tcp_alive, udp_native = asyncio.run(
-        tcp_prefilter(deduped, timeout_s=args.tcp_timeout, concurrency=args.tcp_concurrency)
+        tcp_prefilter(resolved_entries, timeout_s=args.tcp_timeout, concurrency=args.tcp_concurrency)
     )
 
     # Interleave UDP-native + fastest TCP-alive with source diversity
@@ -2247,23 +3177,35 @@ def main() -> int:
             break
         round_idx += 1
 
-    print(f"[UDP] Probing {len(candidates)} candidates with {args.udp_workers} workers (cap={args.max_passed} passed)...")
+    print(
+        f"[UDP] Probing {len(candidates)} candidates (stage1 workers={args.udp_workers}, "
+        f"stage2 quality workers={args.quality_workers}, max_passed="
+        f"{args.max_passed if args.max_passed > 0 else 'unlimited'} after ranking)..."
+    )
+    stage1_passed: List[ServerEntry] = []
     passed: List[ServerEntry] = []
+    engine_failures = 0
+    probe_attempts = 0
     t_udp = time.perf_counter()
 
     with tempfile.TemporaryDirectory(prefix="vpngs_udp_") as tmp_dir:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.udp_workers) as ex:
+        # ---- Stage 1 (fast): tunnel + real UDP (STUN + burst + re-verify) ----
+        t_stage1 = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.udp_workers)) as ex:
             future_map = {
-                ex.submit(probe_single_server, srv, args.singbox, xray_bin, stun_ip, tmp_dir, stun_targets): srv
+                ex.submit(probe_udp_stage1, srv, args.singbox, xray_bin, stun_ip, tmp_dir): srv
                 for srv in candidates
             }
             done = 0
             for fut in concurrent.futures.as_completed(future_map):
                 done += 1
+                probe_attempts += 1
                 srv = future_map[fut]
                 try:
                     res = fut.result()
                 except Exception:
+                    if not srv.failure_stage:
+                        srv.failure_stage = "future_exception"
                     res = None
                 if res:
                     srv.udp_passed = True
@@ -2276,45 +3218,158 @@ def main() -> int:
                     srv.burst_received = res["burst_received"]
                     srv.reverify_ok = res.get("reverify_ok", 0)
                     srv.unstable = res["unstable"]
-                    srv.exit_ip = res.get("exit_ip") or ""
-                    srv.exit_country_code = (res.get("exit_country_code") or "").lower()
+                    stage1_passed.append(srv)
+                else:
+                    if srv.failure_stage in ("engine_start_failed", "engine_unavailable"):
+                        engine_failures += 1
+                    elif not srv.failure_stage:
+                        srv.failure_stage = "unknown_failure"
+                if done % 50 == 0 or done == len(candidates):
+                    print(f"[UDP][Stage1] {done}/{len(candidates)} checked, {len(stage1_passed)} UDP-alive, {engine_failures} engine failures")
+        print(
+            f"[UDP][Stage1] Finished in {time.perf_counter() - t_stage1:.1f}s: "
+            f"{len(stage1_passed)}/{len(candidates)} UDP-alive."
+        )
+
+        # ---- Stage 2: quality measurements for stage-1 survivors only ----
+        t_stage2 = time.perf_counter()
+        if stage1_passed:
+            print(
+                f"[UDP] Stage 2: measuring quality for {len(stage1_passed)} survivors "
+                f"with {args.quality_workers} workers..."
+            )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.quality_workers)) as ex:
+            future_map = {
+                ex.submit(
+                    probe_quality_stage2, srv, args.singbox, xray_bin, stun_ip, tmp_dir, stun_targets
+                ): srv
+                for srv in stage1_passed
+            }
+            done = 0
+            for fut in concurrent.futures.as_completed(future_map):
+                done += 1
+                probe_attempts += 1
+                srv = future_map[fut]
+                try:
+                    extras = fut.result()
+                except Exception:
+                    if not srv.failure_stage:
+                        srv.failure_stage = "quality_exception"
+                    extras = None
+                if extras:
+                    srv.exit_ip = str(extras.get("exit_ip") or "")
+                    srv.exit_country_code = (extras.get("exit_country_code") or "").lower()
                     srv.exit_country = COUNTRY_NAMES.get(srv.exit_country_code, srv.exit_country_code.upper())
                     # Prefer the real exit country over the name/remark guess.
                     if srv.exit_country_code:
                         srv.country_code = srv.exit_country_code
                         srv.country = srv.exit_country
-                    srv.http_status = res.get("http_status")
-                    srv.http_ttfb_ms = res.get("http_ttfb_ms")
-                    srv.dns_ms = res.get("dns_ms")
-                    srv.tls_ms = res.get("tls_ms")
-                    srv.bufferbloat_ms = res.get("bufferbloat_ms")
-                    srv.nat_type = res.get("nat_type") or "unknown"
-                    srv.speed_mbps = res.get("speed_mbps")
-                    srv.services = res.get("services") or {}
+                    srv.http_status = extras.get("http_status")
+                    srv.http_ttfb_ms = extras.get("http_ttfb_ms")
+                    srv.dns_ms = extras.get("dns_ms")
+                    srv.tls_ms = extras.get("tls_ms")
+                    srv.bufferbloat_ms = extras.get("bufferbloat_ms")
+                    srv.nat_type = extras.get("nat_type") or "unknown"
+                    srv.speed_mbps = extras.get("speed_mbps")
+                    srv.services = extras.get("services") or {}
+                    srv.failure_stage = "passed"
                     passed.append(srv)
-                if done % 50 == 0 or done == len(candidates):
-                    print(f"[UDP] Progress: {done}/{len(candidates)} checked, {len(passed)} passed")
-                if len(passed) >= args.max_passed:
-                    for pending_fut in future_map:
-                        pending_fut.cancel()
-                    break
+                else:
+                    if srv.failure_stage in ("engine_start_failed", "engine_unavailable"):
+                        engine_failures += 1
+                    elif not srv.failure_stage:
+                        srv.failure_stage = "post_checks_failed"
+                if done % 25 == 0 or done == len(stage1_passed):
+                    print(
+                        f"[UDP][Stage2] {done}/{len(stage1_passed)} measured, "
+                        f"{len(passed)} passed quality, {engine_failures} engine failures"
+                    )
+        print(
+            f"[UDP][Stage2] Finished in {time.perf_counter() - t_stage2:.1f}s: "
+            f"passed={len(passed)}/{len(stage1_passed)}."
+        )
 
-    print(f"[UDP] Finished in {time.perf_counter() - t_udp:.1f}s: {len(passed)} passed out of {len(candidates)} probed.")
+    print(
+        f"[UDP] Finished in {time.perf_counter() - t_udp:.1f}s: {len(passed)} passed quality, "
+        f"{engine_failures}/{probe_attempts} engine failures."
+    )
 
-    # Prioritize stability before upload: stable -> full cone -> lowest loss
-    # -> fastest burst speed -> lowest avg jitter -> lowest latency.
+    # ---- Persistent 12-check history per canonical_id ----
+    prev_total_runs = 0
+    previous_published_count = 0
+    prev_servers_by_id: Dict[str, Dict[str, Any]] = {}
+    history_store: Dict[str, Dict[str, Any]] = {}
+    if args.upload_firestore:
+        _prev_history, prev_total_runs, previous_published_count, prev_servers_by_id = load_previous_history(
+            args.firebase_project, args.firestore_collection, args.firestore_doc
+        )
+        history_store = load_history_store(
+            args.firebase_project, args.firestore_collection, args.firestore_doc
+        )
+    total_runs = prev_total_runs + 1
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_epoch = int(now_utc.timestamp())
+    prev_snapshot: Dict[str, Dict[str, Any]] = {}
+    for s in candidates:
+        if s.failure_stage in INFRA_FAILURE_STAGES:
+            # Infrastructure/engine failures are not the server's fault; keep its history untouched.
+            continue
+        prev = history_store.get(s.stable_id)
+        if prev is None:
+            prev_manifest = prev_servers_by_id.get(s.stable_id) or prev_servers_by_id.get(s.legacy_id)
+            if prev_manifest is not None:
+                prev = _seed_history_entry_from_server(prev_manifest, now_epoch)
+            else:
+                prev = {"window": "", "last_success": "", "last_seen_epoch": now_epoch, "first_seen": now_iso}
+        prev_snapshot[s.stable_id] = dict(prev)
+        passed_now = s.failure_stage == "passed"
+        window = _update_history_window(str(prev.get("window") or ""), passed_now)
+        stats = _window_stats(window)
+        s.streak = stats["streak"]
+        s.runs_seen = stats["runs_seen"]
+        s.uptime_percent = stats["uptime_percent"]
+        s.history_score = stats["history_score"]
+        s.first_seen = str(prev.get("first_seen") or now_iso)
+        s.last_success = now_iso if passed_now else str(prev.get("last_success") or "")
+        s.last_seen = now_iso if passed_now else (str(prev.get("last_success") or prev.get("first_seen") or ""))
+        history_store[s.stable_id] = {
+            "window": window,
+            "last_success": s.last_success,
+            "last_seen_epoch": now_epoch,
+            "first_seen": s.first_seen,
+        }
+
+    # Reliability-first ranking (12-check window uptime/history score before raw quality).
     passed.sort(key=lambda s: (
         1 if s.unstable else 0,
-        0 if s.nat_type == "full_cone" else (1 if s.nat_type == "unknown" else 2),
-        s.udp_loss_percent if s.udp_loss_percent is not None else 100.0,
+        -s.history_score,
         -s.uptime_percent,
+        -s.streak,
+        s.udp_loss_percent if s.udp_loss_percent is not None else 100.0,
+        0 if s.nat_type == "full_cone" else (1 if s.nat_type == "unknown" else 2),
         s.bufferbloat_ms if s.bufferbloat_ms is not None else 9999.0,
         -(s.speed_mbps if s.speed_mbps is not None else 0.0),
         s.udp_jitter_ms if s.udp_jitter_ms is not None else 99999.0,
         s.udp_latency_ms if s.udp_latency_ms is not None else 99999.0,
     ))
-    # Real dedupe by exit IP: two links behind the same exit must not both ship.
+    # Post-probe IP:Port dedupe: same endpoint can appear in several links
+    # (different protocols/params); ranking already put the best working one
+    # first, so only the best link per resolved IP:Port is kept.
     unique_passed: List[ServerEntry] = []
+    seen_endpoints: Set[str] = set()
+    for s in passed:
+        endpoint_key = f"{(s.connect_ip or s.resolved_ip or s.host).strip().lower()}:{s.port}"
+        if endpoint_key in seen_endpoints:
+            continue
+        seen_endpoints.add(endpoint_key)
+        unique_passed.append(s)
+    if len(unique_passed) != len(passed):
+        print(f"[Dedupe] Removed {len(passed) - len(unique_passed)} duplicate IP:Port servers (after probing).")
+    passed = unique_passed
+
+    # Real dedupe by exit IP: two links behind the same exit must not both ship.
+    unique_passed = []
     seen_exit_ips: Set[str] = set()
     for s in passed:
         if s.exit_ip and s.exit_ip in seen_exit_ips:
@@ -2325,24 +3380,73 @@ def main() -> int:
     if len(unique_passed) != len(passed):
         print(f"[Dedupe] Removed {len(passed) - len(unique_passed)} duplicate exit-IP servers.")
     passed = unique_passed
+    if args.max_passed > 0 and len(passed) > args.max_passed:
+        print(f"[Select] Keeping top {args.max_passed} of {len(passed)} ranked servers.")
+        passed = passed[:args.max_passed]
     assign_clean_names(passed)
 
-    prev_history: Dict[str, Dict[str, Any]] = {}
-    prev_total_runs = 0
-    if args.upload_firestore:
-        prev_history, prev_total_runs = load_previous_history(
-            args.firebase_project, args.firestore_collection, args.firestore_doc
+    # Optional short grace/watch merge for previously stable servers that failed
+    # one quality check (never stage-1 UDP failures, fake proxies or engine issues).
+    watch_records: List[Dict[str, Any]] = []
+    if args.upload_firestore and passed:
+        watch_seen_exit_ips = {s.exit_ip for s in passed if s.exit_ip}
+        watch_seen_endpoints = {
+            f"{(s.connect_ip or s.resolved_ip or s.host).strip().lower()}:{s.port}" for s in passed
+        }
+        watch_limit = min(WATCH_MAX_SERVERS, max(1, int(math.ceil(len(passed) * WATCH_MAX_RATIO))))
+        watch_candidates = sorted(
+            [s for s in candidates if s.failure_stage in WATCH_TRANSIENT_FAILURES],
+            key=lambda s: -_window_stats(str(prev_snapshot.get(s.stable_id, {}).get("window") or ""))["passes"],
         )
-    total_runs = prev_total_runs + 1
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for s in passed:
-        prev = prev_history.get(s.stable_id) or {}
-        s.streak = int(prev.get("streak", 0)) + 1
-        s.runs_seen = int(prev.get("runs_seen", 0)) + 1
-        s.first_seen = str(prev.get("first_seen") or now_iso)
-        s.last_seen = now_iso
-        s.uptime_percent = round(min(100.0, (s.runs_seen / max(1, total_runs)) * 100.0), 1)
-        s.history_score = round(min(1.0, s.streak / HISTORY_SCORE_FULL_STREAK), 3)
+        for s in watch_candidates:
+            if watch_limit <= 0:
+                break
+            snap = prev_snapshot.get(s.stable_id)
+            if not snap:
+                continue
+            before = _window_stats(str(snap.get("window") or ""))
+            if before["runs_seen"] < 10 or before["passes"] < 10 or before["streak"] < 5:
+                continue
+            prev_srv = prev_servers_by_id.get(s.stable_id)
+            if not isinstance(prev_srv, dict):
+                continue
+            if str(prev_srv.get("contract_version") or "") != CONTRACT_VERSION:
+                continue
+            if str(prev_srv.get("id") or "") != s.stable_id:
+                continue
+            last_success = str(snap.get("last_success") or prev_srv.get("last_success") or prev_srv.get("last_seen") or "")
+            try:
+                ls_dt = datetime.strptime(last_success, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            except Exception:
+                continue
+            age_hours = (now_utc - ls_dt).total_seconds() / 3600.0
+            if age_hours < -0.1 or age_hours > WATCH_GRACE_HOURS:
+                continue
+            prev_endpoint = f"{str(prev_srv.get('host') or '').strip().lower()}:{int(prev_srv.get('port') or 0)}"
+            if prev_endpoint in watch_seen_endpoints:
+                continue
+            exit_ip = str(prev_srv.get("exit_ip") or "")
+            if exit_ip and exit_ip in watch_seen_exit_ips:
+                continue
+            rec = dict(prev_srv)
+            after = _window_stats(_update_history_window(str(snap.get("window") or ""), False))
+            rec["streak"] = after["streak"]
+            rec["runs_seen"] = after["runs_seen"]
+            rec["uptime_percent"] = after["uptime_percent"]
+            rec["history_score"] = after["history_score"]
+            rec["last_success"] = last_success
+            rec["last_seen"] = str(prev_srv.get("last_seen") or last_success)
+            rec["watch_only"] = True
+            rec["watch_reason"] = s.failure_stage
+            watch_records.append(rec)
+            if exit_ip:
+                watch_seen_exit_ips.add(exit_ip)
+            watch_limit -= 1
+        if watch_records:
+            print(
+                f"[History] Kept {len(watch_records)} stable server(s) in short grace/watch state "
+                f"(last success <= {WATCH_GRACE_HOURS:g}h)."
+            )
 
     source_counts: Dict[str, int] = {}
     output_servers: List[Dict[str, Any]] = []
@@ -2350,6 +3454,8 @@ def main() -> int:
         source_counts[s.source] = source_counts.get(s.source, 0) + 1
         output_servers.append({
             "id": s.stable_id,
+            "contract_version": CONTRACT_VERSION,
+            "config_hash": s.config_hash,
             "name": s.remark,
             "country": s.country,
             "country_code": s.country_code,
@@ -2378,6 +3484,7 @@ def main() -> int:
             "uptime_percent": s.uptime_percent,
             "first_seen": s.first_seen,
             "last_seen": s.last_seen,
+            "last_success": s.last_success,
             "udp": {
                 "passed": True,
                 "latency_ms": s.udp_latency_ms,
@@ -2391,16 +3498,20 @@ def main() -> int:
                 "unstable": s.unstable,
             },
         })
+    for rec in watch_records:
+        src = str(rec.get("source") or "FlareFeed")
+        source_counts[src] = source_counts.get(src, 0) + 1
+        output_servers.append(rec)
 
-    now_utc = datetime.now(timezone.utc)
     payload: Dict[str, Any] = {
         "schema_version": 2,
+        "contract_version": CONTRACT_VERSION,
         "total_runs": total_runs,
-        "updated_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": now_iso,
         "updated_at_epoch_ms": int(now_utc.timestamp() * 1000),
         "scanner": "github-actions",
         "total_raw": len(raw_entries),
-        "total_deduped": len(deduped),
+        "total_deduped": len(resolved_entries),
         "total_tcp_alive": len(tcp_alive),
         "total_scanned": len(candidates),
         "total_udp_passed": len(output_servers),
@@ -2416,12 +3527,37 @@ def main() -> int:
         if len(output_servers) == 0:
             print("[Firestore][WARN] Skipping upload because 0 servers passed UDP (preserving previous DB list).")
             return 0
+        allowed, gate_reasons = evaluate_health_gate(
+            previous_published_count,
+            len(output_servers),
+            probe_attempts,
+            engine_failures,
+            force_publish=args.force_publish,
+        )
+        if not allowed:
+            print("[HealthGate][WARN] Publish blocked; preserving previous Firestore list:")
+            for reason in gate_reasons:
+                print(f"[HealthGate][WARN]  - {reason}")
+            if not args.force_publish:
+                print("[HealthGate][WARN] Re-run manually with --force-publish / workflow input force_publish=true to override.")
+            return 0
+        if args.force_publish:
+            print("[HealthGate] --force-publish supplied; bypassing health gate.")
         upload_to_firestore(
             payload,
             project_id=args.firebase_project,
             collection=args.firestore_collection,
             doc_id=args.firestore_doc,
         )
+        # Persist history only after the atomic manifest publish succeeded.
+        if history_store:
+            save_history_store(
+                args.firebase_project,
+                args.firestore_collection,
+                args.firestore_doc,
+                history_store,
+                now_iso,
+            )
 
     return 0
 
